@@ -1,6 +1,6 @@
 # ps5-vrr-unlock
 
-**VRR for PS5 FWs <= 5.02 (which lack VRR options)**
+**VRR for PS5 FWs <= 5.00 (which lack VRR options)**
 
 _**4.51 only for now; testers/logs needed from other firmware (see below)**_
 
