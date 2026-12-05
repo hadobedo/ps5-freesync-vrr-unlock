@@ -286,7 +286,7 @@ static int discover(uint32_t key, uint32_t value, vr_setting *out, vr_table *t)
     int rc = vr_find_table(c, t);
     if (!rc) {
         say("  settings table %#lx (%d entries)\n", (unsigned long)t->addr, t->n);
-        for (int k = 0; k < 2 && !rc; k++) {
+        for (int k = 0; k < 2; k++) { /* both keys are reported; only `key` decides the result */
             const uint32_t kk = k ? VR_KEY_MONITOR_TYPE : VR_KEY_VRR;
             vr_setting s;
             if (vr_find_setting(c, t, kk, value, &s)) {
@@ -378,10 +378,11 @@ int main(void)
             int on_now = 0;
             for (int i = 0; i < nplan; i++)
                 on_now |= code_state(&plan[i].p) == 1;
-            if (rc && on_now)
-                say("  (VRR is on: the patch replaces what the finders look for; run vrr-check after a reboot)\n");
-            say("  check: %s; nothing was written\n", rc ? "the finders FAILED on this firmware" : "the finders found everything");
-            notify("VRR check: %s.\nNothing changed. Report: " LOG, rc ? "this firmware is not understood" : "this firmware looks supported");
+            const char *res = rc && on_now ? "VRR is on (the patch hides what the finders look for: check again after a reboot)"
+                              : rc  ? "the finders FAILED: this firmware is not understood"
+                                    : "the finders found everything: this firmware looks supported";
+            say("  check: %s; nothing was written\n", res);
+            notify("VRR check: %s.\nNothing changed. Report: " LOG, rc && on_now ? "VRR is on" : rc ? "this firmware is not understood" : "this firmware looks supported");
             if (g_out)
                 fclose(g_out);
             return rc ? 1 : 0;
