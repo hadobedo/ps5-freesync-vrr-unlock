@@ -4,6 +4,7 @@
  *                                               decoder against objdump)
  * Exit status 0 when everything matches (or the firmware has no expected values: results are printed only). */
 #include "../src/find/find.h"
+#include "../src/profiles.h"
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -173,6 +174,23 @@ int main(int argc, char **argv)
             CHECK("patch at", s.patch_at, x->s[k].patch_at);
             CHECK("patch len", s.patch_len, x->s[k].patch_len);
         }
+        /* the tested profile for this firmware: same addresses as the finders, and its original bytes in memory */
+        for (size_t i = 0; i < sizeof PROFILES / sizeof PROFILES[0]; i++)
+            for (int j = 0; PROFILES[i].fw == d.fw && j < PROFILES[i].npatch; j++) {
+                const vr_patch *pp = &PROFILES[i].p[j];
+                if (pp->key != s.key)
+                    continue;
+                uint8_t cur[VR_MAX_PATCH];
+                CHECK("profile table", PROFILES[i].table, t.addr);
+                CHECK("profile stored", pp->stored, s.stored);
+                if (pp->current)
+                    CHECK("profile current", pp->current, s.current);
+                CHECK("profile patch inside the finders' range",
+                      pp->patch_at >= s.patch_at && pp->patch_at + pp->patch_len <= s.patch_at + s.patch_len, 1);
+                CHECK("profile original bytes in memory",
+                      !dread(&d, pp->patch_at, cur, pp->patch_len) && !memcmp(cur, pp->orig, pp->patch_len), 1);
+                printf("  profile %s: consistent\n", PROFILES[i].tested);
+            }
     }
     vr_close(c);
     printf(x ? (bad ? "%d FAILURE(S)\n" : "all as expected\n") : "(no expected values for this firmware)\n", bad);
