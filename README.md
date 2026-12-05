@@ -1,40 +1,34 @@
-# ps5-vrr-unlock
+# ps5-vrr-freesync-unlock
 
-**VRR for PS5 FWs <= 5.00 (which lack VRR options)**
+**Enables VRR on PS5 for FreeSync monitors over HDMI 2.0(b).** Also enables VRR on firmware 5.00 and older (which lacks VRR options).
 
-_**4.51 only for now; testers/logs needed from other firmware (see below)**_
+Normally, the PS5 only does VRR on displays with HDMI 2.1 VRR. But surprisingly, it has FreeSync support built in too;
+Sony just keeps it switched off :P 
+This payload simply switches it on, so your HDMI 2.0(b) FreeSync monitor can finally
+enjoy butter-smooth VRR on your PS5 :)
 
 ## How to use
 
-1. Jailbreak and run kstuff.
-2. Send the `vrr-enable.elf` payload (port 9021).
-3. Launch your game! Your screen's refresh rate (& FPS on your TV/monitor's OSD) should now follow the frame rate.
+1. Jailbreak.
+2. Send `vrr-on.elf` (port 9021).
+3. FW 5.02+: if VRR doesn't kick in, set Settings > Screen and Video > Video Output > VRR to Automatic (once; it's remembered).
+4. Launch your game.
 
-**It lasts until you reboot: send it once per boot. To turn it off, reboot or send `vrr-disable.elf`.**
+Lasts until reboot. Add to your payload autoloader or similar.
+To turn off: reboot.
 
-## Support matrix
+## Support
 
-- Tested only on my base PS5, 4.51, with a FreeSync monitor (48–165 Hz) at 120 Hz output, using
-  [ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg), whose frame generation paces its frames for VRR (on main since
-  V0.10 TEST 2, and in my [test builds](https://github.com/hadobedo/ps5-mvfg/releases)).
-- **Other firmware isn't supported yet!** See below.
+| FW | Status |
+| --- | --- |
+| 4.51 | Tested (FreeSync 48–165 Hz) |
+| 13.60 | Tested by a user (FreeSync over HDMI 2.0, 60–165 Hz) |
+| Others | Should work: `vrr-on` finds what it needs in your firmware by itself, and changes nothing if it can't |
 
-## Help support your firmware
+- Your monitor needs FreeSync over HDMI. VRR only works within its HDMI FreeSync range.
+- **HDMI 2.1 VRR displays on FW 5.02+ don't need this.**
 
-I only have a FW 4.51 PS5 within the relevant FW range, so I need reports from others to add support for more FWs! Run `vrr-probe.elf` and grab `/data/vrr-probe.txt` for me. `vrr-probe.elf` is **read-only**: it reads & logs video
-service (SceSysAvControl) data and writes what `vrr-enable` would need for your firmware to `/data/vrr-probe.txt`, including:
-
-- your firmware version;
-- the video service's memory map;
-- every place its code uses the VRR setting, with the bytes around it;
-- its video settings table, with each setting's name;
-- the strings in it that mention VRR (these show whether your firmware has VRR code at all).
-
-Instructions (much the same as above):
-
-1. Jailbreak and run kstuff.
-2. Send the `vrr-probe.elf` payload (port 9021).
-3. Fetch `/data/vrr-probe.txt` over FTP and open an issue with it attached, as well as your firmware.
+Not working? Send `vrr-check.elf` (read-only) and open an issue with `/data/ps5-vrr-unlock.txt`, your FW and your monitor.
 
 ## Build
 

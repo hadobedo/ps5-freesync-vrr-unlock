@@ -1,4 +1,4 @@
-/* vrr-on.elf / vrr-off.elf / vrr-check.elf - system VRR (FreeSync / HDMI VRR) for PS5, any firmware the finders
+/* vrr-on.elf / vrr-check.elf - system VRR (FreeSync / HDMI VRR) for PS5, any firmware the finders
  * understand. Memory only (SceSysAvControl and, on 4.51, the kernel's VRR flag): nothing goes to the registry, and a
  * reboot undoes everything.
  *  - firmware with a profile (src/profiles.h: 4.51, 13.60): the exact bytes tested on real consoles;
@@ -6,7 +6,7 @@
  *    found is kept in STATE so it can be recognised and undone later (the patch hides the key id it was found by).
  * Settings forced to 2: v_vrr on firmware before 5.02 (no VRR setting), v_vrr_monitor_type from 5.02 (the VRR
  * setting exists, but FreeSync monitors need monitor type 2).
- * VRR_MODE 1 on, 0 off, 2 check (writes nothing to the console's memory: reports what the finders and the profile
+ * Turning it off is a reboot. VRR_MODE 1 on, 2 check (writes nothing to the console's memory: reports what the finders and the profile
  * see, for a firmware that is not supported yet). Every write is refused unless the bytes/values there are exactly
  * the expected ones. Report: LOG. */
 #include <errno.h>
@@ -28,7 +28,6 @@
 #ifndef VRR_MODE
 #define VRR_MODE 1
 #endif
-#define ON (VRR_MODE == 1)
 #define CHECK (VRR_MODE == 2)
 #define LOG "/data/ps5-vrr-unlock.txt"
 #define STATEDIR "/data/ps5-vrr-unlock"
@@ -203,7 +202,7 @@ static int set_kflag(uint64_t off, uint64_t want)
 /* ---- state for firmware without a profile: one line per patch ---- */
 typedef struct {
     vr_patch p;
-    uint32_t stored0, current0; /* values before the first "on", restored by "off" */
+    uint32_t stored0, current0; /* values before the first "on" (for the record) */
 } vr_saved;
 
 static void tohex(char *o, const uint8_t *b, int n)
@@ -321,7 +320,7 @@ int main(void)
     g_out = fopen(LOG, "a");
     const uint32_t fwfull = kernel_get_fw_version();
     const uint16_t fw = fwfull >> 16;
-    say("\nps5-vrr-unlock %s | firmware %#010x\n", ON ? "on" : CHECK ? "check" : "off", fwfull);
+    say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "check" : "on", fwfull);
     g_pid = find_pid("SceSysAvControl");
     say("  SceSysAvControl pid %d\n", g_pid);
     if (g_pid < 0) { say("  not found, NOTHING written\n"); notify(FAIL_MSG); return 1; }
@@ -388,7 +387,6 @@ int main(void)
             return rc ? 1 : 0;
         }
         if (rc) { say("  finders failed, NOTHING written\n"); notify("VRR: this firmware is not supported yet.\nNothing changed. Report: " LOG); return 1; }
-        if (!ON) { say("  VRR was not turned on by this tool since the last reboot: nothing to undo\n"); notify("VRR off (nothing to undo)."); return 0; }
         plan[0].p = (vr_patch){s.key, s.value, s.patch_at, s.patch_len, {0}, {0}, s.stored, s.current};
         memcpy(plan[0].p.orig, s.orig, s.patch_len);
         memcpy(plan[0].p.patched, s.patched, s.patch_len);
@@ -402,12 +400,12 @@ int main(void)
     int fs = -1, hdmi = -1;
     if (pf && pf->sink)
         monitor(pf->sink, &fs, &hdmi);
-    if (ON && fs == 0 && hdmi == 0) {
+    if (fs == 0 && hdmi == 0) {
         say("  this display reports no VRR, NOTHING written\n");
         notify("VRR: this display reports no VRR (FreeSync / HDMI 2.1 VRR).\nNothing changed.");
         return 1;
     }
-    if (ON && fw >= 0x0502 && fs == 0 && hdmi == 1) {
+    if (fw >= 0x0502 && fs == 0 && hdmi == 1) {
         say("  HDMI 2.1 VRR display: the system's own VRR setting works, NOTHING written\n");
         notify("VRR: this display has HDMI 2.1 VRR.\nUse Settings > Screen and Video > VRR.");
         return 0;
@@ -416,19 +414,17 @@ int main(void)
     for (int i = 0; i < nplan; i++) {
         const vr_patch *p = &plan[i].p;
         say("  key %#x:\n", p->key);
-        const uint32_t vs = ON ? p->value : plan[i].stored0, vc = ON ? p->value : plan[i].current0;
-        if (set_code(p, ON) || set_val("stored value", p->stored, vs) || (p->current && set_val("current value", p->current, vc))) {
+        if (set_code(p, 1) || set_val("stored value", p->stored, p->value) ||
+            (p->current && set_val("current value", p->current, p->value))) {
             notify(FAIL_MSG);
             return 1;
         }
     }
     int kf = 0;
     if (pf && pf->kflag)
-        kf = set_kflag(pf->kflag, ON ? 7 : 0);
+        kf = set_kflag(pf->kflag, 7);
 
-    if (!ON)
-        notify("VRR off.");
-    else if (kf)
+    if (kf)
         notify("VRR on. Launch your game, close it,\nthen launch it again.");
     else
         notify("VRR on%s.\nLaunch your game.\n(Already running? Close it and launch it again.)",
