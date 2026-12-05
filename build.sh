@@ -9,4 +9,5 @@ mkdir -p out
 "$CC" -O2 -Wall -DVRR_ON=1 -o out/vrr-enable.elf src/vrr-enable.c -lkernel_sys
 "$CC" -O2 -Wall -DVRR_ON=0 -o out/vrr-disable.elf src/vrr-enable.c -lkernel_sys
 "$CC" -O2 -Wall -o out/vrr-probe.elf src/vrr-probe.c -lkernel_sys
+"$CC" -O2 -Wall -o "out/vrr-probe-502+.elf" src/vrr-probe-502plus.c -lkernel_sys
 ls -l out/*.elf
