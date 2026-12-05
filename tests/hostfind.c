@@ -1,4 +1,4 @@
-/* Host test for src/find: runs the finders on a vrr-probe-502+ memory copy (the folder with map.txt and the .bin
+/* Host test for src/find: runs the finders on a vrr-probe memory copy (the folder with map.txt and the .bin
  * files) and compares the results with the addresses verified by hand for that firmware.
  *   hostfind <dump folder> [--starts <file>]   (--starts writes every decoded instruction start, for checking the
  *                                               decoder against objdump)

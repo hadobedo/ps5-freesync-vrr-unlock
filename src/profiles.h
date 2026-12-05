@@ -1,5 +1,5 @@
 /* Known-good firmware profiles: the exact bytes and addresses tested on real consoles. Firmware without a profile is
- * handled by the finders in src/find (vrr-check.elf reports what they find there without writing anything). */
+ * handled by the finders in src/find (vrr-probe.elf reports what they find there without writing anything). */
 #ifndef VRR_PROFILES_H
 #define VRR_PROFILES_H
 #include <stdint.h>

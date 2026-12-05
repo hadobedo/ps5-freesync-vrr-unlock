@@ -28,7 +28,7 @@ To turn off: reboot.
 - Your monitor needs FreeSync over HDMI. VRR only works within its HDMI FreeSync range.
 - **HDMI 2.1 VRR displays on FW 5.02+ don't need this.**
 
-Not working? Send `vrr-check.elf` (read-only) and open an issue with `/data/ps5-vrr-unlock.txt`, your FW and your monitor.
+Not working? Send `vrr-probe.elf` (read-only) and open an issue with `/data/vrr-probe.txt`, your FW and your monitor.
 
 ## Build
 

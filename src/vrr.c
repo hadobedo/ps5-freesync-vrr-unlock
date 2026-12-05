@@ -1,4 +1,4 @@
-/* vrr-on.elf / vrr-check.elf - system VRR (FreeSync / HDMI VRR) for PS5, any firmware the finders
+/* vrr-on.elf / vrr-probe.elf - system VRR (FreeSync / HDMI VRR) for PS5, any firmware the finders
  * understand. Memory only (SceSysAvControl and, on 4.51, the kernel's VRR flag): nothing goes to the registry, and a
  * reboot undoes everything.
  *  - firmware with a profile (src/profiles.h: 4.51, 13.60): the exact bytes tested on real consoles;
@@ -6,9 +6,9 @@
  *    found is kept in STATE so it can be recognised and undone later (the patch hides the key id it was found by).
  * Settings forced to 2: v_vrr on firmware before 5.02 (no VRR setting), v_vrr_monitor_type from 5.02 (the VRR
  * setting exists, but FreeSync monitors need monitor type 2).
- * Turning it off is a reboot. VRR_MODE 1 on, 2 check (writes nothing to the console's memory: reports what the finders and the profile
+ * Turning it off is a reboot. VRR_MODE 1 on, 2 probe (writes nothing to the console's memory: reports what the finders and the profile
  * see, for a firmware that is not supported yet). Every write is refused unless the bytes/values there are exactly
- * the expected ones. Report: LOG. */
+ * the expected ones. Report: /data/ps5-vrr-unlock.txt (on), /data/vrr-probe.txt + /data/vrr-probe/ (probe). */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -25,18 +25,20 @@
 #include "find/find.h"
 #include "profiles.h"
 
+int probe_dump(pid_t pid); /* probe.c */
+
 #ifndef VRR_MODE
 #define VRR_MODE 1
 #endif
 #define CHECK (VRR_MODE == 2)
-#define LOG "/data/ps5-vrr-unlock.txt"
+#define LOG (CHECK ? "/data/vrr-probe.txt" : "/data/ps5-vrr-unlock.txt")
 #define STATEDIR "/data/ps5-vrr-unlock"
 #define STATE STATEDIR "/state.txt"
 #define CHUNK 0x10000
 
 static FILE *g_out;
-static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void say(const char *fmt, ...)
+void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void say(const char *fmt, ...)
 {
     va_list a;
     va_start(a, fmt);
@@ -317,10 +319,10 @@ static void monitor(uint64_t sink, int *fs, int *hdmi)
 
 int main(void)
 {
-    g_out = fopen(LOG, "a");
+    g_out = fopen(LOG, CHECK ? "w" : "a");
     const uint32_t fwfull = kernel_get_fw_version();
     const uint16_t fw = fwfull >> 16;
-    say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "check" : "on", fwfull);
+    say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "probe" : "on", fwfull);
     g_pid = find_pid("SceSysAvControl");
     say("  SceSysAvControl pid %d\n", g_pid);
     if (g_pid < 0) { say("  not found, NOTHING written\n"); notify(FAIL_MSG); return 1; }
@@ -380,13 +382,16 @@ int main(void)
             const char *res = rc && on_now ? "VRR is on (the patch hides what the finders look for: check again after a reboot)"
                               : rc  ? "the finders FAILED: this firmware is not understood"
                                     : "the finders found everything: this firmware looks supported";
-            say("  check: %s; nothing was written\n", res);
-            notify("VRR check: %s.\nNothing changed. Report: " LOG, rc && on_now ? "VRR is on" : rc ? "this firmware is not understood" : "this firmware looks supported");
+            say("  check: %s\n", res);
+            say("\n== memory report\n");
+            probe_dump(g_pid);
+            say("\nprobe done; nothing was changed\n");
+            notify("VRR probe: %s.\nNothing changed. Report: %s", rc && on_now ? "VRR is on" : rc ? "this firmware is not understood" : "this firmware looks supported", LOG);
             if (g_out)
                 fclose(g_out);
             return rc ? 1 : 0;
         }
-        if (rc) { say("  finders failed, NOTHING written\n"); notify("VRR: this firmware is not supported yet.\nNothing changed. Report: " LOG); return 1; }
+        if (rc) { say("  finders failed, NOTHING written\n"); notify("VRR: this firmware is not supported yet.\nNothing changed. Please send vrr-probe.elf and report it."); return 1; }
         plan[0].p = (vr_patch){s.key, s.value, s.patch_at, s.patch_len, {0}, {0}, s.stored, s.current};
         memcpy(plan[0].p.orig, s.orig, s.patch_len);
         memcpy(plan[0].p.patched, s.patched, s.patch_len);

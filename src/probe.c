@@ -1,17 +1,11 @@
-/* vrr-probe-502+.elf - READ-ONLY probe for firmware that HAS the VRR setting (5.02 and newer), where the toggle is
- * greyed out because the display isn't an HDMI 2.1 VRR display (for example a FreeSync monitor over HDMI 2.0).
- * Nothing on the console is changed. It writes only:
- *  - /data/vrr-probe-502.txt: the report (also printed);
- *  - /data/vrr-probe-502/: a copy of the video service's (SceSysAvControl's) memory, one file per region, named
- *    <start address>-<protection>.bin, plus map.txt - for offline analysis of how this firmware decides on VRR.
- * The report has:
- *  - the firmware version and SceSysAvControl's memory map;
+/* The memory part of vrr-probe.elf (READ-ONLY): a report of SceSysAvControl's VRR-related data and a copy of its
+ * memory, for adding a firmware the finders don't understand. Written through say() into the probe's report; the
+ * memory copy goes to DUMPDIR (<start address>-p<protection>.bin per region, plus map.txt). The report has:
+ *  - SceSysAvControl's memory map;
  *  - every place its code loads the /VIDEOOUT/vrr key id (0x0A720000), with the bytes around it;
- *  - its video settings table: every entry, and the current values the service works with (the u32 array right
- *    after the table on 4.51: table + N * 0x10, one value per entry);
- *  - every EDID (the monitor's own description, which holds its FreeSync / VRR range) found in its memory, with
- *    the bytes before and after it, to find where the service keeps what it parsed from it;
- *  - the strings in its memory that name VRR or FreeSync. */
+ *  - its video settings table: every entry with its name, and the words right after the table;
+ *  - every EDID found in its memory (with the bytes around it);
+ *  - the strings in its memory that name VRR, FreeSync or adaptive sync. */
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,8 +18,7 @@
 #include <ps5/kernel.h>
 
 #define KEY_VRR 0x0A720000u
-#define REPORT "/data/vrr-probe-502.txt"
-#define DUMPDIR "/data/vrr-probe-502"
+#define DUMPDIR "/data/vrr-probe"
 #define CHUNK 0x10000
 #define MAX_CODE_HITS 32
 #define MAX_STR_HITS 80
@@ -34,34 +27,7 @@
 #define DUMP_REGION_MAX (32UL << 20) /* a region bigger than this is not copied (heaps of other data) */
 #define DUMP_TOTAL_MAX (192UL << 20)
 
-static FILE *g_out;
-
-static void say(const char *fmt, ...)
-{
-    va_list a;
-    va_start(a, fmt);
-    vprintf(fmt, a);
-    va_end(a);
-    if (g_out) {
-        va_start(a, fmt);
-        vfprintf(g_out, fmt, a);
-        va_end(a);
-    }
-}
-
-static pid_t find_pid(const char *name)
-{
-    for (pid_t p = 1; p < 4096; p++) {
-        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p};
-        unsigned char kp[2048];
-        size_t len = sizeof kp;
-        if (sysctl(mib, 4, kp, &len, NULL, 0) || len < 0x1bf + 20)
-            continue;
-        if (strstr((const char *)kp + 0x1bf, name))
-            return p;
-    }
-    return -1;
-}
+void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 static void hexdump(pid_t pid, uint64_t from, size_t n)
 {
@@ -94,21 +60,9 @@ struct region {
     int prot, type;
 };
 
-int main(void)
+int probe_dump(pid_t pid)
 {
-    g_out = fopen(REPORT, "w");
     const uint32_t fw = kernel_get_fw_version();
-    say("vrr-probe-502+ 1 | firmware %#010x (%x.%02x)\n", fw, (fw >> 24) & 0xff, (fw >> 16) & 0xff);
-
-    const pid_t pid = find_pid("SceSysAvControl");
-    say("SceSysAvControl pid %d\n", pid);
-    if (pid < 0) {
-        say("SceSysAvControl not found: nothing else to report\n");
-        if (g_out)
-            fclose(g_out);
-        return 1;
-    }
-
     /* the memory map (sysctl kern.proc.vmmap: struct kinfo_vmentry, size at +0, type +4, start +8, end +16, prot +56) */
     int mib[4] = {CTL_KERN, KERN_PROC, 32 /* KERN_PROC_VMMAP */, pid};
     size_t len = 0;
@@ -283,9 +237,7 @@ int main(void)
     }
 
     say("\ndone: %d code place(s), %d table(s), %d EDID(s), %d string(s), %d region(s) copied.\n"
-        "Send " REPORT " and the folder " DUMPDIR "/ (FTP).\n",
+        "The folder " DUMPDIR "/ is a copy of the video service's memory: send it only if asked, privately.\n",
         ncode, ntab, nedid, nstr, ndumped);
-    if (g_out)
-        fclose(g_out);
     return 0;
 }

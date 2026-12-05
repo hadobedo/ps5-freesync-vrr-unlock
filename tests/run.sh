@@ -1,6 +1,6 @@
 #!/bin/sh
 # Host tests for src/find (the firmware-agnostic finders). Builds tests/hostfind with the PC's C compiler and runs it
-# on each vrr-probe-502+ memory copy given (a folder with map.txt and the .bin files). The copies are Sony's code and
+# on each vrr-probe memory copy given (a folder with map.txt and the .bin files). The copies are Sony's code and
 # are not part of this repository.
 #   tests/run.sh <dump folder> [<dump folder>...]
 set -e

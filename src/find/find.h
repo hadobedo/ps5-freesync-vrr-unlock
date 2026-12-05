@@ -1,7 +1,7 @@
 /* Firmware-agnostic discovery of what the VRR unlock patches in SceSysAvControl, from its memory alone.
  * Every result is anchored on the video settings' registry key ids (0x0Axx0000), which stay the same across
  * firmware; nothing here depends on an address. Pure C: it runs on the console (reading the process) and on a PC
- * (reading a vrr-probe-502+ memory copy, for tests). Any ambiguity (no match or more than one) is a failure. */
+ * (reading a vrr-probe memory copy, for tests). Any ambiguity (no match or more than one) is a failure. */
 #ifndef VRR_FIND_H
 #define VRR_FIND_H
 #include <stddef.h>
