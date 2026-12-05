@@ -425,15 +425,11 @@ int main(void)
             return 1;
         }
     }
-    int kf = 0;
     if (pf && pf->kflag)
-        kf = set_kflag(pf->kflag, 7);
+        set_kflag(pf->kflag, 7);
 
-    if (kf)
-        notify("VRR on. Launch your game, close it,\nthen launch it again.");
-    else
-        notify("VRR on%s.\nLaunch your game.\n(Already running? Close it and launch it again.)",
-               pf ? "" : " (untested firmware)");
+    /* a game that is already running keeps the video mode it opened with: it needs a restart to get VRR */
+    notify("VRR on%s.\nLaunch your game (restart it if it's already running).", pf ? "" : " (untested firmware)");
     if (g_out)
         fclose(g_out);
     return 0;
