@@ -1,4 +1,4 @@
-# ps5-vrr-freesync-unlock
+# ps5-freesync-vrr-unlock
 
 **Enables VRR on PS5 for FreeSync monitors over HDMI 2.0(b).** Also enables VRR on firmware 5.00 and older (which lacks VRR options).
 
