@@ -15,7 +15,7 @@ enjoy butter-smooth VRR on your PS5 :)
 4. Launch your game.
 
 Lasts until reboot. Add to your payload autoloader or similar.
-To turn off: FW 5.02+, set the same VRR setting to Off; older firmware, reboot.
+To turn off: reboot.
 
 When it works, the notification says "VRR on" (on tested firmware with the monitor's FreeSync range, e.g. "VRR on
 (FreeSync 48-165 Hz)"). If your monitor can show its current refresh rate, it now follows the game's frame rate.
