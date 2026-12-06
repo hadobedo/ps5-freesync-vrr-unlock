@@ -35,6 +35,7 @@ int probe_dump(pid_t pid); /* probe.c */
 #define STATEDIR "/data/ps5-vrr-unlock"
 #define STATE STATEDIR "/state.txt"
 #define CHUNK 0x10000
+#define LOG_MAX (256 * 1024) /* the "on" report is appended to on every run (autoloaders): start over past this */
 
 static FILE *g_out;
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -70,7 +71,17 @@ static void notify(const char *fmt, ...)
     say("  [notification] %s\n", req.message);
     (void)sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
 }
-#define FAIL_MSG "VRR: could not apply.\nNothing or only part was changed; reboot to be safe."
+/* a failure says whether this run changed anything (g_wrote): only then is a reboot needed before trying again */
+static int g_wrote;
+static void fail(void)
+{
+    if (CHECK)
+        notify("VRR probe: could not run.\nNothing changed. Details: %s", LOG);
+    else if (g_wrote)
+        notify("VRR: could not apply.\nPart was changed: reboot before trying again. Details: %s", LOG);
+    else
+        notify("VRR: could not apply.\nNothing changed. Details: %s", LOG);
+}
 
 /* ---- the SceSysAvControl process ---- */
 static pid_t g_pid;
@@ -158,6 +169,7 @@ static int set_code(const vr_patch *p, int on)
     int prot = kernel_get_vmem_protection(g_pid, page, span);
     if (prot < 0) { say("    code: cannot read protection, NOT writing\n"); return -1; }
     if (kernel_mprotect(g_pid, page, span, prot | 2)) { say("    code: mprotect failed, NOT writing\n"); return -1; }
+    g_wrote = 1;
     const int rc = kernel_proc_copyin(g_pid, want, p->patch_at, p->patch_len);
     const int rc2 = kernel_mprotect(g_pid, page, span, prot);
     kernel_proc_copyout(g_pid, p->patch_at, cur, p->patch_len);
@@ -172,6 +184,7 @@ static int set_val(const char *what, uint64_t a, uint32_t v)
     const uint32_t cur = rd(a);
     if (cur == v) { say("    %s already %u\n", what, v); return 0; }
     if (cur > 2) { say("    %s is %u (unexpected), NOT writing\n", what, cur); return -1; }
+    g_wrote = 1;
     const int rc = kernel_proc_copyin(g_pid, &v, a, 4);
     say("    %s %u -> %u rc=%d (readback %u)\n", what, cur, v, rc, rd(a));
     return (rc || rd(a) != v) ? -1 : 0;
@@ -281,7 +294,7 @@ static int discover(uint32_t key, uint32_t value, vr_setting *out, vr_table *t)
     static vr_region rg[256];
     const int nr = regions(rg, 256);
     if (nr <= 0) { say("  memory map: failed\n"); return -1; }
-    const vr_mem mem = {proc_read, NULL, rg, nr > VR_MAX_REGIONS ? VR_MAX_REGIONS : nr};
+    const vr_mem mem = {proc_read, NULL, rg, nr}; /* vr_open keeps at most VR_MAX_REGIONS code and data regions each */
     vr_ctx *c = vr_open(&mem, logv);
     if (!c) { say("  finders: could not read the process\n"); return -1; }
     int rc = vr_find_table(c, t);
@@ -308,24 +321,28 @@ static int discover(uint32_t key, uint32_t value, vr_setting *out, vr_table *t)
     return rc;
 }
 
-static void monitor(uint64_t sink, int *fs, int *hdmi)
+/* range: the FreeSync range in Hz (min, max) */
+static void monitor(uint64_t sink, int *fs, int *hdmi, int range[2])
 {
     uint8_t sk[4] = {0};
     kernel_proc_copyout(g_pid, sink + 0x365, sk, 4);
     *fs = sk[0] & 1;
     *hdmi = sk[3] != 0;
+    range[0] = sk[1];
+    range[1] = sk[2];
     say("  monitor: FreeSync %d (%u-%u Hz) HDMI 2.1 VRR %d\n", *fs, sk[1], sk[2], *hdmi);
 }
 
 int main(void)
 {
-    g_out = fopen(LOG, CHECK ? "w" : "a");
+    struct stat lst;
+    g_out = fopen(LOG, CHECK || (!stat(LOG, &lst) && lst.st_size > LOG_MAX) ? "w" : "a");
     const uint32_t fwfull = kernel_get_fw_version();
     const uint16_t fw = fwfull >> 16;
     say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "probe" : "on", fwfull);
     g_pid = find_pid("SceSysAvControl");
     say("  SceSysAvControl pid %d\n", g_pid);
-    if (g_pid < 0) { say("  not found, NOTHING written\n"); notify(FAIL_MSG); return 1; }
+    if (g_pid < 0) { say("  not found, NOTHING written\n"); fail(); return 1; }
 
     const vr_profile *pf = NULL;
     for (size_t i = 0; i < sizeof PROFILES / sizeof PROFILES[0]; i++)
@@ -334,19 +351,31 @@ int main(void)
     const uint32_t key = fw < 0x0502 ? VR_KEY_VRR : VR_KEY_MONITOR_TYPE;
 
     vr_saved plan[2];
-    int nplan = 0;
+    int nplan = 0, mismatch = 0;
     if (pf) {
         say("  profile: %s\n", pf->tested);
-        if (rd(pf->table) != VR_KEY_FIRST) { say("  settings table not at %#lx, NOTHING written\n", (unsigned long)pf->table); notify(FAIL_MSG); return 1; }
-        for (int i = 0; i < pf->npatch; i++) {
+        /* another build of the same firmware version can move things: then the profile is not used, the finders are */
+        const char *bad = rd(pf->table) != VR_KEY_FIRST ? "the settings table is not where the profile has it" : NULL;
+        for (int i = 0; !bad && i < pf->npatch; i++) {
             const vr_patch *p = &pf->p[i];
-            if (rd(p->stored - 4) != p->key) { say("  key %#x not at %#lx, NOTHING written\n", p->key, (unsigned long)(p->stored - 4)); notify(FAIL_MSG); return 1; }
+            if (rd(p->stored - 4) != p->key)
+                bad = "a key is not where the profile has it";
+            else if (code_state(p) < 0)
+                bad = "the code is not what the profile expects";
             plan[nplan].p = *p;
             plan[nplan].stored0 = plan[nplan].current0 = 0;
             nplan++;
         }
-    } else {
-        say("  no profile for this firmware: %s\n", CHECK ? "running the finders" : "using the finders (untested firmware)");
+        if (bad) {
+            mismatch = 1;
+            say("  profile does not match this console (%s): %s\n", bad, CHECK ? "running the finders" : "using the finders instead");
+            pf = NULL;
+            nplan = 0;
+        }
+    }
+    if (!pf) {
+        if (!mismatch)
+            say("  no profile for this firmware: %s\n", CHECK ? "running the finders" : "using the finders (untested firmware)");
         nplan = state_load(fw, plan, 2);
         for (int i = 0; i < nplan; i++)
             if (rd(plan[i].p.stored - 4) != plan[i].p.key || code_state(&plan[i].p) < 0)
@@ -373,8 +402,8 @@ int main(void)
                     plan[i].p.current ? rd(plan[i].p.current) : 0);
             }
             if (pf && pf->sink) {
-                int fs, hdmi;
-                monitor(pf->sink, &fs, &hdmi);
+                int fs, hdmi, range[2];
+                monitor(pf->sink, &fs, &hdmi, range);
             }
             int on_now = 0;
             for (int i = 0; i < nplan; i++)
@@ -398,21 +427,22 @@ int main(void)
         plan[0].stored0 = rd(s.stored);
         plan[0].current0 = rd(s.current);
         nplan = 1;
-        if (state_save(fw, plan, nplan)) { say("  cannot write " STATE ", NOTHING written\n"); notify(FAIL_MSG); return 1; }
+        if (state_save(fw, plan, nplan)) { say("  cannot write " STATE ", NOTHING written\n"); fail(); return 1; }
     }
 
     /* the monitor (known only with a profile) */
-    int fs = -1, hdmi = -1;
+    int fs = -1, hdmi = -1, range[2] = {0, 0};
     if (pf && pf->sink)
-        monitor(pf->sink, &fs, &hdmi);
+        monitor(pf->sink, &fs, &hdmi, range);
     if (fs == 0 && hdmi == 0) {
         say("  this display reports no VRR, NOTHING written\n");
-        notify("VRR: this display reports no VRR (FreeSync / HDMI 2.1 VRR).\nNothing changed.");
+        notify("VRR: this display reports no FreeSync or HDMI 2.1 VRR.\nTurn FreeSync on in the monitor's own menu and try again. "
+               "Nothing changed.");
         return 1;
     }
     if (fw >= 0x0502 && fs == 0 && hdmi == 1) {
         say("  HDMI 2.1 VRR display: the system's own VRR setting works, NOTHING written\n");
-        notify("VRR: this display has HDMI 2.1 VRR.\nUse Settings > Screen and Video > VRR.");
+        notify("VRR: this display has HDMI 2.1 VRR.\nUse Settings > Screen and Video > Video Output > VRR.");
         return 0;
     }
 
@@ -421,15 +451,22 @@ int main(void)
         say("  key %#x:\n", p->key);
         if (set_code(p, 1) || set_val("stored value", p->stored, p->value) ||
             (p->current && set_val("current value", p->current, p->value))) {
-            notify(FAIL_MSG);
+            fail();
             return 1;
         }
     }
-    if (pf && pf->kflag)
-        set_kflag(pf->kflag, 7);
+    /* without the kernel flag (4.51) a game may only get VRR from its second launch */
+    const int kflag_ok = !(pf && pf->kflag) || !set_kflag(pf->kflag, 7);
 
     /* a game that is already running keeps the video mode it opened with: it needs a restart to get VRR */
-    notify("VRR on%s.\nLaunch your game (restart it if it's already running).", pf ? "" : " (untested firmware)");
+    char what[48] = "";
+    if (!pf)
+        snprintf(what, sizeof what, " (untested firmware)");
+    else if (fs == 1 && range[0] > 0 && range[1] > range[0])
+        snprintf(what, sizeof what, " (FreeSync %d-%d Hz)", range[0], range[1]);
+    notify("VRR on%s.\n%s", what,
+           kflag_ok ? "Launch your game (restart it if it's already running)."
+                    : "Launch your game; if VRR is not active, restart the game once.");
     if (g_out)
         fclose(g_out);
     return 0;

@@ -7,6 +7,10 @@ Sony just keeps it switched off :P
 This payload simply switches it on, so your HDMI 2.0(b) FreeSync monitor can finally
 enjoy butter-smooth VRR on your PS5 :)
 
+It only changes the running video service in memory: no system setting or system file is changed (it writes only
+its own log and notes in `/data`), and a reboot undoes it. On FW 5.02+ it makes Sony's own VRR setting work with
+FreeSync monitors; on 5.00 and older (no VRR setting) it turns VRR on directly.
+
 ## How to use
 
 1. Jailbreak.
@@ -16,6 +20,9 @@ enjoy butter-smooth VRR on your PS5 :)
 
 Lasts until reboot. Add to your payload autoloader or similar.
 To turn off: reboot.
+
+When it works, the notification says "VRR on" (on tested firmware with the monitor's FreeSync range, e.g. "VRR on
+(FreeSync 48-165 Hz)"). If your monitor can show its current refresh rate, it now follows the game's frame rate.
 
 ## Support
 
@@ -28,11 +35,27 @@ To turn off: reboot.
 - Your monitor needs FreeSync over HDMI. VRR only works within its HDMI FreeSync range.
 - **HDMI 2.1 VRR displays on FW 5.02+ don't need this.**
 
-Not working? Send `vrr-probe.elf` (read-only) and open an issue with `/data/vrr-probe.txt`, your FW and your monitor.
+## Troubleshooting
+
+- **"This display reports no FreeSync or HDMI 2.1 VRR"**: turn FreeSync (or Adaptive-Sync) on in the monitor's own
+  menu; on some monitors only some HDMI inputs have it. Then send `vrr-on.elf` again.
+- **"VRR on", but no VRR in the game**:
+  - Restart the game if it was already running when you sent the payload.
+  - FW 5.02+: Settings > Screen and Video > Video Output > VRR must be Automatic or On. For games without VRR support,
+    Sony's "Apply to Unsupported Games" option below it can help (Sony advises turning it off if a game misbehaves).
+  - The game's frame rate must be inside the monitor's HDMI FreeSync range. Over HDMI it is often narrower than over
+    DisplayPort.
+- **"Could not apply"**: the details are in `/data/ps5-vrr-unlock.txt`. If the notification says part was changed,
+  reboot before trying again.
+- **Still not working**: send `vrr-probe.elf` (read-only) and [open an issue](../../issues/new/choose) with
+  `/data/vrr-probe.txt`, your FW and your monitor. Don't post the `/data/vrr-probe/` folder: it is a copy of Sony's
+  code; send it only if asked, privately.
 
 ## Build
 
     PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk ./build.sh
+
+Tests on a PC (no console needed): `tests/unit.sh`. With `vrr-probe` memory copies: `tests/run.sh <folder>...`.
 
 ## License
 
