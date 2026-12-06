@@ -35,6 +35,7 @@ int probe_dump(pid_t pid); /* probe.c */
 #define STATEDIR "/data/ps5-vrr-unlock"
 #define STATE STATEDIR "/state.txt"
 #define CHUNK 0x10000
+#define LOG_MAX (256 * 1024) /* the "on" report is appended to on every run (autoloaders): start over past this */
 
 static FILE *g_out;
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -281,7 +282,7 @@ static int discover(uint32_t key, uint32_t value, vr_setting *out, vr_table *t)
     static vr_region rg[256];
     const int nr = regions(rg, 256);
     if (nr <= 0) { say("  memory map: failed\n"); return -1; }
-    const vr_mem mem = {proc_read, NULL, rg, nr > VR_MAX_REGIONS ? VR_MAX_REGIONS : nr};
+    const vr_mem mem = {proc_read, NULL, rg, nr}; /* vr_open keeps at most VR_MAX_REGIONS code and data regions each */
     vr_ctx *c = vr_open(&mem, logv);
     if (!c) { say("  finders: could not read the process\n"); return -1; }
     int rc = vr_find_table(c, t);
@@ -319,7 +320,8 @@ static void monitor(uint64_t sink, int *fs, int *hdmi)
 
 int main(void)
 {
-    g_out = fopen(LOG, CHECK ? "w" : "a");
+    struct stat lst;
+    g_out = fopen(LOG, CHECK || (!stat(LOG, &lst) && lst.st_size > LOG_MAX) ? "w" : "a");
     const uint32_t fwfull = kernel_get_fw_version();
     const uint16_t fw = fwfull >> 16;
     say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "probe" : "on", fwfull);
@@ -334,19 +336,31 @@ int main(void)
     const uint32_t key = fw < 0x0502 ? VR_KEY_VRR : VR_KEY_MONITOR_TYPE;
 
     vr_saved plan[2];
-    int nplan = 0;
+    int nplan = 0, mismatch = 0;
     if (pf) {
         say("  profile: %s\n", pf->tested);
-        if (rd(pf->table) != VR_KEY_FIRST) { say("  settings table not at %#lx, NOTHING written\n", (unsigned long)pf->table); notify(FAIL_MSG); return 1; }
-        for (int i = 0; i < pf->npatch; i++) {
+        /* another build of the same firmware version can move things: then the profile is not used, the finders are */
+        const char *bad = rd(pf->table) != VR_KEY_FIRST ? "the settings table is not where the profile has it" : NULL;
+        for (int i = 0; !bad && i < pf->npatch; i++) {
             const vr_patch *p = &pf->p[i];
-            if (rd(p->stored - 4) != p->key) { say("  key %#x not at %#lx, NOTHING written\n", p->key, (unsigned long)(p->stored - 4)); notify(FAIL_MSG); return 1; }
+            if (rd(p->stored - 4) != p->key)
+                bad = "a key is not where the profile has it";
+            else if (code_state(p) < 0)
+                bad = "the code is not what the profile expects";
             plan[nplan].p = *p;
             plan[nplan].stored0 = plan[nplan].current0 = 0;
             nplan++;
         }
-    } else {
-        say("  no profile for this firmware: %s\n", CHECK ? "running the finders" : "using the finders (untested firmware)");
+        if (bad) {
+            mismatch = 1;
+            say("  profile does not match this console (%s): %s\n", bad, CHECK ? "running the finders" : "using the finders instead");
+            pf = NULL;
+            nplan = 0;
+        }
+    }
+    if (!pf) {
+        if (!mismatch)
+            say("  no profile for this firmware: %s\n", CHECK ? "running the finders" : "using the finders (untested firmware)");
         nplan = state_load(fw, plan, 2);
         for (int i = 0; i < nplan; i++)
             if (rd(plan[i].p.stored - 4) != plan[i].p.key || code_state(&plan[i].p) < 0)
