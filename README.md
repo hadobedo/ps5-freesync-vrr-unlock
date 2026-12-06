@@ -34,6 +34,8 @@ Not working? Send `vrr-probe.elf` (read-only) and open an issue with `/data/vrr-
 
     PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk ./build.sh
 
+Tests on a PC (no console needed): `tests/unit.sh`. With `vrr-probe` memory copies: `tests/run.sh <folder>...`.
+
 ## License
 
 GPL-3.0, see [LICENSE](LICENSE).
