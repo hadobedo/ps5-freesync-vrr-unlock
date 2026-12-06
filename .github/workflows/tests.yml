@@ -1,0 +1,20 @@
+# Host tests (no console needed) and a compile check of the payload sources against the PS5 payload SDK's headers.
+# Building the .elf files needs the installed SDK (build.sh); this only checks that the sources compile cleanly.
+name: tests
+on: [push, pull_request]
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests (finders on a synthetic image, decoder vs objdump)
+        run: sh tests/unit.sh
+      - name: Compile check of vrr-on / vrr-probe against the SDK headers
+        run: |
+          git clone --depth 1 https://github.com/ps5-payload-dev/sdk "$RUNNER_TEMP/sdk"
+          for mode in 1 2; do
+            clang -target x86_64-sie-ps5 -nostdinc -isystem "$RUNNER_TEMP/sdk/include/freebsd" \
+              -isystem "$RUNNER_TEMP/sdk/include" -isystem "$(clang -print-resource-dir)/include" \
+              -O2 -Wall -Wextra -Werror -fsyntax-only -DVRR_MODE=$mode \
+              src/vrr.c src/probe.c src/find/find.c src/find/lde.c
+          done
