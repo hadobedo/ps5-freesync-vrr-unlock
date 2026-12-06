@@ -7,6 +7,10 @@ Sony just keeps it switched off :P
 This payload simply switches it on, so your HDMI 2.0(b) FreeSync monitor can finally
 enjoy butter-smooth VRR on your PS5 :)
 
+It only changes the running video service in memory: no setting, file or registry entry is touched, and a reboot
+undoes it. On FW 5.02+ it makes Sony's own VRR setting work with FreeSync monitors; on 5.00 and older (no VRR setting)
+it turns VRR on directly.
+
 ## How to use
 
 1. Jailbreak.
