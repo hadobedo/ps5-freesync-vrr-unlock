@@ -2,6 +2,8 @@
 # Pushing a version tag (v*) also attaches the two .elf files to that tag's GitHub release, creating it if needed.
 name: tests
 on: [push, pull_request]
+permissions:
+  contents: read # the release job asks for write itself
 env:
   SDK_VERSION: v0.50 # https://github.com/ps5-payload-dev/sdk/releases
   SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
@@ -25,7 +27,7 @@ jobs:
         run: |
           PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk" ./build.sh > build.log 2>&1 || { cat build.log; exit 1; }
           cat build.log
-          ! grep -q 'warning:' build.log
+          if grep -q 'warning:' build.log; then echo "::error::compiler warnings (see above)"; exit 1; fi
           (cd out && sha256sum vrr-on.elf vrr-probe.elf > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
