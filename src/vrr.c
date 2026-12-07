@@ -473,7 +473,7 @@ static int lfc_begin(void)
 {
     const int lrc = lfc_start();
     say("  LFC: %s\n", !lrc ? "on (log /data/vrr-lfcd.txt)"
-                      : lrc > 0 ? "not needed, this firmware has its own LFC"
+                      : lrc > 0 ? "off, Sony's own LFC used (/data/ps5-vrr-unlock/lfc-native)"
                                 : "register check failed, not running");
     return !lrc;
 }

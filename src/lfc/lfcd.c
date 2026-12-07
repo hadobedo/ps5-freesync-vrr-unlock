@@ -9,7 +9,8 @@
  *     +0x1b30..+0x1b33 (stored value-1), frame count +0x1b4c, last refresh lines +0x1b97; HUBPn (stride 0xdc from
  *     +0x5a0) primary surface address +0x6a
  * Nothing Sony-specific is hard-coded: the VRR range is whatever the driver programmed (baseline MIN/MAX).
- * Firmware with its own LFC (its strings in kernel data, see native_lfc): the daemon does not run.
+ * Firmware with its own LFC (its strings in kernel data, see native_lfc): runs anyway (Sony's may not cover FreeSync
+ * over HDMI, and how it is switched on is not known); /data/ps5-vrr-unlock/lfc-native leaves it to Sony's instead.
  *
  * Loop (~1.5 kHz):
  *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97).
@@ -57,6 +58,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define NHUBP 4
 #define AMASK 0x000FFFFFFFFFF000UL
 #define TOGGLEFILE "/data/vrr-lfc-toggle"
+#define LFC_NATIVE "/data/ps5-vrr-unlock/lfc-native"
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 
@@ -110,7 +112,7 @@ static uint64_t mapped(uint64_t va)
 
 /* Sony's own LFC (newer firmware: seen in 13.60's display driver, "lfc active:%d insert:%d,%d, count:%d"; 4.51 has
  * none): its strings in the kernel's data segment (read-only scan of the first 32 MB, mapped pages only).
- * 1 = found (this daemon stays off), 0 = not found */
+ * 1 = found, 0 = not found */
 static int native_lfc(FILE *t)
 {
     static const char *const pat[] = {"lfc active:", "lfc mode "};
@@ -182,7 +184,12 @@ int lfc_start(void)
     hz = (double)sceKernelGetTscFrequency();
     fprintf(t, "LFC daemon fw %#x tsc %.0f\n", kernel_get_fw_version(), hz);
     if (!find_regs(t)) { fclose(t); t = NULL; (void)unlink(PIDFILE); return -1; }
-    if (native_lfc(t)) { fclose(t); t = NULL; (void)unlink(PIDFILE); return 1; }
+    /* our LFC runs on every firmware; LFC_NATIVE hands it to Sony's own where the firmware has one (only then is the
+     * kernel scanned) */
+    if (!access(LFC_NATIVE, F_OK) && native_lfc(t)) {
+        fprintf(t, LFC_NATIVE " exists: Sony's LFC is used, this one does not run\n");
+        fclose(t); t = NULL; (void)unlink(PIDFILE); return 1;
+    }
     fflush(t);
     return 0;
 }
