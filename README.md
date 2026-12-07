@@ -21,8 +21,12 @@ FreeSync monitors; on 5.00 and older (no VRR setting) it turns VRR on directly.
 Lasts until reboot. Add to your payload autoloader or similar.
 To turn off: reboot.
 
-When it works, the notification says "VRR on" (on tested firmware with the monitor's FreeSync range, e.g. "VRR on
-(FreeSync 48-165 Hz)"). If your monitor can show its current refresh rate, it now follows the game's frame rate.
+When it works, the notification says "VRR on" (on tested firmware with the display's VRR range, e.g. "VRR on
+(FreeSync 48-165 Hz)" or "VRR on (HDMI 2.1 VRR 48-120 Hz)"). If your monitor can show its current refresh rate, it
+now follows the game's frame rate.
+
+On tested firmware `vrr-on` then stays running and shows the new display's VRR range whenever you switch monitor,
+input or cable. It only reads; to turn the popups off, create the folder `/data/ps5-vrr-unlock/nowatch`.
 
 ## Support
 
