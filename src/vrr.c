@@ -468,6 +468,29 @@ static int watch_tick(void)
     return 1;
 }
 
+/* LFC (low framerate compensation, src/lfc): below the VRR range, frames repeat evenly. 1 = started */
+static int lfc_begin(void)
+{
+    const int lrc = lfc_start();
+    say("  LFC: %s\n", !lrc ? "on (log /data/vrr-lfcd.txt)"
+                      : lrc > 0 ? "not needed, this firmware has its own LFC"
+                                : "register check failed, not running");
+    return !lrc;
+}
+/* stays resident: LFC and the display watch, in one loop (either may be off) */
+static void resident(int lfc, int watching)
+{
+    if (lfc || watching)
+        detach();
+    if (lfc)
+        lfc_run(watching ? watch_tick : NULL);
+    else
+        while (watching) {
+            sleep(1);
+            watching = watch_tick();
+        }
+}
+
 int main(void)
 {
     /* sent again while vrr-on runs with LFC: that one turns LFC off (or back on) and says so; VRR stays on */
@@ -578,8 +601,13 @@ int main(void)
         return 1;
     }
     if (fw >= 0x0502 && fs == 0 && hdmi == 1) {
-        say("  HDMI 2.1 VRR display: the system's own VRR setting works, NOTHING written\n");
-        notify("VRR: this display has HDMI 2.1 VRR.\nUse Settings > Screen and Video > Video Output > VRR.");
+        say("  HDMI 2.1 VRR display: the system's own VRR setting works, NOTHING written for VRR\n");
+        /* Sony's VRR, but LFC can still help (firmware without its own LFC) */
+        const int lfc = lfc_begin();
+        notify("VRR: this display has HDMI 2.1 VRR%s.\nUse Settings > Screen and Video > Video Output > VRR.", lfc ? " (+ LFC)" : "");
+        resident(lfc, 0);
+        if (g_out)
+            fclose(g_out);
         return 0;
     }
 
@@ -604,12 +632,7 @@ int main(void)
         if (name[0])
             snprintf(what, sizeof what, " (%s)", name);
     }
-    /* stays resident: LFC (low framerate compensation: below the VRR range, frames repeat evenly) and the display
-     * watch, in one loop */
-    const int lrc = lfc_start(), lfc = lrc == 0;
-    say("  LFC: %s\n", lfc ? "on (log /data/vrr-lfcd.txt)"
-                       : lrc > 0 ? "not needed, this firmware has its own LFC"
-                                 : "register check failed, not running");
+    const int lfc = lfc_begin();
     notify("VRR on%s%s.\n%s", what, lfc ? " + LFC" : "",
            kflag_ok ? "Launch your game (restart it if it's already running)."
                     : "Launch your game; if VRR is not active, restart the game once.");
@@ -619,15 +642,7 @@ int main(void)
         if (!mon_read(pf->sink, raw))
             watching = watch_start(pf->sink, raw);
     }
-    if (lfc || watching)
-        detach();
-    if (lfc)
-        lfc_run(watching ? watch_tick : NULL);
-    else
-        while (watching) {
-            sleep(1);
-            watching = watch_tick();
-        }
+    resident(lfc, watching);
     if (g_out)
         fclose(g_out);
     return 0;
