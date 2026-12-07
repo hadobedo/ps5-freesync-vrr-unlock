@@ -14,7 +14,7 @@ FreeSync monitors; on 5.00 and older (no VRR setting) it turns VRR on directly.
 ## How to use
 
 1. Jailbreak.
-2. Send `vrr-on.elf` (port 9021).
+2. Send `vrr-on.elf` (from [Releases](../../releases/latest)) to port 9021.
 3. FW 5.02+: if VRR doesn't kick in, set Settings > Screen and Video > Video Output > VRR to Automatic (once; it's remembered).
 4. Launch your game.
 

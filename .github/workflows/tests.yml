@@ -1,7 +1,10 @@
-# Host tests (no console needed) and a compile check of the payload sources against the PS5 payload SDK's headers.
-# Building the .elf files needs the installed SDK (build.sh); this only checks that the sources compile cleanly.
+# Host tests (no console needed) and a real build of vrr-on.elf and vrr-probe.elf with the PS5 payload SDK.
+# Pushing a version tag (v*) also attaches the two .elf files to that tag's GitHub release, creating it if needed.
 name: tests
 on: [push, pull_request]
+env:
+  SDK_VERSION: v0.50 # https://github.com/ps5-payload-dev/sdk/releases
+  SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
 jobs:
   host:
     runs-on: ubuntu-latest
@@ -9,12 +12,43 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unit tests (finders on a synthetic image, decoder vs objdump)
         run: sh tests/unit.sh
-      - name: Compile check of vrr-on / vrr-probe against the SDK headers
+      - name: Install the PS5 payload SDK
         run: |
-          git clone --depth 1 https://github.com/ps5-payload-dev/sdk "$RUNNER_TEMP/sdk"
-          for mode in 1 2; do
-            clang -target x86_64-sie-ps5 -nostdinc -isystem "$RUNNER_TEMP/sdk/include/freebsd" \
-              -isystem "$RUNNER_TEMP/sdk/include" -isystem "$(clang -print-resource-dir)/include" \
-              -O2 -Wall -Wextra -Werror -fsyntax-only -DVRR_MODE=$mode \
-              src/vrr.c src/probe.c src/find/find.c src/find/lde.c
-          done
+          sudo apt-get update && sudo apt-get install -y clang-18 lld-18 llvm-18
+          curl -sSfL -o "$RUNNER_TEMP/sdk.zip" \
+            "https://github.com/ps5-payload-dev/sdk/releases/download/$SDK_VERSION/ps5-payload-sdk.zip"
+          echo "$SDK_SHA256  $RUNNER_TEMP/sdk.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP"
+      - name: Build (fails on any compiler warning)
+        env:
+          LLVM_CONFIG: /usr/bin/llvm-config-18 # the SDK otherwise takes the newest LLVM on the runner image
+        run: |
+          PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk" ./build.sh > build.log 2>&1 || { cat build.log; exit 1; }
+          cat build.log
+          ! grep -q 'warning:' build.log
+          (cd out && sha256sum vrr-on.elf vrr-probe.elf > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: payloads
+          path: |
+            out/vrr-on.elf
+            out/vrr-probe.elf
+            out/SHA256SUMS
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: host
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: payloads
+      - name: Attach the payloads to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" vrr-on.elf vrr-probe.elf SHA256SUMS --clobber
