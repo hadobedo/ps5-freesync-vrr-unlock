@@ -1,4 +1,6 @@
 /* LFC daemon for PS5 (DCN 2.0), offset-free. Writes ONLY OTG0 V_TOTAL_MIN / MAX / MID.
+ * Idea: HSgod's ViceTuner (github.com/HSgod/ps5-fpsunlocker-gta6), which does LFC inside one game through its flip
+ * rate. This is a different method (display controller registers, every game); no code from it.
  *
  * Invariants it relies on (checked at start, fails safe):
  *   - page-table root from the payload SDK (proc -> vmspace -> pmap: pm_pml4 - pm_cr3 = direct-map base)
@@ -7,6 +9,7 @@
  *     +0x1b30..+0x1b33 (stored value-1), frame count +0x1b4c, last refresh lines +0x1b97; HUBPn (stride 0xdc from
  *     +0x5a0) primary surface address +0x6a
  * Nothing Sony-specific is hard-coded: the VRR range is whatever the driver programmed (baseline MIN/MAX).
+ * Firmware with its own LFC (its strings in kernel data, see native_lfc): the daemon does not run.
  *
  * Loop (~1.5 kHz):
  *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97).
@@ -17,22 +20,28 @@
  *   - frame time < 0.85 x MAX (multiplier would be 1), or no flip for 4 x MAX -> baseline written back (VRR as the driver set it).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
  *     are stable for 2 s, takes them as the new baseline.
- *   - /data/vrr-lfc-stop exists, or the game (big app) closes -> baseline restored, exit. Status every 5 s in
- *     /data/vrr-lfcd.txt.
- * Toggle: sending this payload while a daemon is running (pid file present + log written in the last 7 s) stops that daemon
- * instead of starting a second one. Starting needs a game running. */
+ *   - frame generation (ps5-mvfg) loading -> stands down (baseline restored), see fg_loading.
+ *   - game (big app) closes -> baseline restored, waits for the next game. Status every 5 s in /data/vrr-lfcd.txt.
+ * Part of vrr-on.elf: after VRR is turned on the payload stays resident (lfc_start + lfc_run; the display watch runs in
+ * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
+ * /data/vrr-lfc-toggle (lfc_toggle_running): the resident one turns LFC off (VRR range restored) or back on. */
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <sys/time.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+#include <stdlib.h>
+#include "lfcd.h"
 #include <ps5/kernel.h>
-typedef struct { char useless1[45]; char message[3075]; } notify_request_t;
-int sceKernelSendNotificationRequest(int, notify_request_t *, unsigned long, int);
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
+typedef struct { char useless1[45]; char message[3075]; } lfc_notify_t;
+int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 
 #define GPU_REG_PA 0xe0600000UL
 #define BLK 0x34c0u
@@ -47,23 +56,16 @@ int sceSystemServiceGetAppIdOfRunningBigApp(void);
 #define R_SURF(n) (BLK + 0x5a0 + (n) * 0xdc + 0x6a) /* HUBPn primary surface address (low) */
 #define NHUBP 4
 #define AMASK 0x000FFFFFFFFFF000UL
-#define STOPFILE "/data/vrr-lfc-stop"
+#define TOGGLEFILE "/data/vrr-lfc-toggle"
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 
-static uint64_t regs;
+static uint64_t regs, g_pml4, g_dmap;
 static double hz;
 static int kptr(uint64_t p) { return (p >> 48) == 0xffff && p != ~0UL; }
 static uint64_t rq(uint64_t a) { uint64_t v = 0; if (kptr(a)) (void)kernel_copyout((intptr_t)a, &v, 8); return v; }
 static uint32_t rr(uint32_t idx) { uint32_t v = 0; (void)kernel_copyout((intptr_t)(regs + (uint64_t)idx * 4), &v, 4); return v; }
 static void wr(uint32_t idx, uint32_t v) { (void)kernel_copyin(&v, (intptr_t)(regs + (uint64_t)idx * 4), 4); }
-static void note(const char *m)
-{
-    notify_request_t n;
-    memset(&n, 0, sizeof n);
-    snprintf(n.message, sizeof n.message, "%s", m);
-    sceKernelSendNotificationRequest(0, &n, sizeof n, 0);
-}
 
 /* vtotal range in lines (not minus 1); keeps MIN <= MAX at every step */
 static void set_range(uint32_t mn, uint32_t mx)
@@ -79,6 +81,8 @@ static int find_regs(FILE *t)
     const uint64_t proc = (uint64_t)kernel_get_proc(getpid()), vms = rq(proc + KERNEL_OFFSET_PROC_P_VMSPACE);
     const uint64_t pmap = vms + KERNEL_OFFSET_VMSPACE_VM_PMAP, pml4 = rq(pmap + 0x20), cr3 = rq(pmap + 0x28), dmap = pml4 - cr3;
     if (!kptr(pml4) || (cr3 & 0xfff) || (dmap & 0x3fffffffUL)) { fprintf(t, "pmap root not sane\n"); return 0; }
+    g_pml4 = pml4;
+    g_dmap = dmap;
     const uint64_t va = dmap + GPU_REG_PA;
     uint64_t e = rq(pml4 + ((va >> 39) & 0x1ff) * 8);
     for (int l = 0, sh = 30; (e & 1) && l < 3; l++, sh -= 9) {
@@ -91,60 +95,183 @@ static int find_regs(FILE *t)
     return 1;
 }
 
+/* bytes readable at va (up to the end of its page; 4K, 2M or 1G), 0 when not mapped: nothing unmapped is ever read */
+static uint64_t mapped(uint64_t va)
+{
+    uint64_t e = rq(g_pml4 + ((va >> 39) & 0x1ff) * 8);
+    for (int l = 0, sh = 30; l < 3; l++, sh -= 9) {
+        if (!(e & 1)) return 0;
+        e = rq(g_dmap + (e & AMASK) + ((va >> sh) & 0x1ff) * 8);
+        if (!(e & 1)) return 0;
+        if (l < 2 && (e & 0x80)) return (1UL << sh) - (va & ((1UL << sh) - 1));
+    }
+    return 0x1000 - (va & 0xfff);
+}
+
+/* Sony's own LFC (newer firmware: seen in 13.60's display driver, "lfc active:%d insert:%d,%d, count:%d"; 4.51 has
+ * none): its strings in the kernel's data segment (read-only scan of the first 32 MB, mapped pages only).
+ * 1 = found (this daemon stays off), 0 = not found */
+static int native_lfc(FILE *t)
+{
+    static const char *const pat[] = {"lfc active:", "lfc mode "};
+    static unsigned char b[0x10000 + 16];
+    const uint64_t base = (uint64_t)KERNEL_ADDRESS_DATA_BASE, end = base + 0x2000000;
+    uint64_t scanned = 0;
+    size_t keep = 0;
+    for (uint64_t va = base; va < end;) {
+        uint64_t n = mapped(va);
+        if (!n) { va = (va | 0xfff) + 1; keep = 0; continue; }
+        if (n > 0x10000) n = 0x10000;
+        if (va + n > end) n = end - va;
+        if (kernel_copyout((intptr_t)va, b + keep, n)) { va += n; keep = 0; continue; }
+        const size_t len = keep + n;
+        for (unsigned i = 0; i < sizeof pat / sizeof pat[0]; i++) {
+            const size_t pl = strlen(pat[i]);
+            for (size_t o = 0; o + pl <= len; o++)
+                if (b[o] == (unsigned char)pat[i][0] && !memcmp(b + o, pat[i], pl)) {
+                    fprintf(t, "firmware has its own LFC (\"%s\" at kdata+%#lx)\n", pat[i], (unsigned long)(va - keep + o - base));
+                    return 1;
+                }
+        }
+        keep = len < 16 ? len : 16; /* a string across two reads */
+        memmove(b, b + len - keep, keep);
+        scanned += n;
+        va += n;
+    }
+    fprintf(t, "no LFC of the firmware's own (%lu MB of kernel data scanned)\n", (unsigned long)(scanned >> 20));
+    return 0;
+}
+
 static int sane(uint32_t mn, uint32_t mx) { return mn >= 200 && mx >= mn && mx < 0x7fff; }
 
-int main(void)
+static FILE *t;
+static void note(const char *m)
 {
-    notify_request_t r;
-    memset(&r, 0, sizeof r);
-    {
-        FILE *pf = fopen(PIDFILE, "r");
-        int opid = 0;
-        struct stat st;
-        if (pf) { if (fscanf(pf, "%d", &opid) != 1) opid = 0; fclose(pf); }
-        if (opid > 0 && opid != getpid() && !stat(LOGFILE, &st) && time(NULL) - st.st_mtime < 7) {
-            FILE *sf = fopen(STOPFILE, "w");
-            if (sf) fclose(sf);
-            snprintf(r.message, sizeof r.message, "LFC turning off...");
-            goto out;
-        }
-    }
-    const int app = sceSystemServiceGetAppIdOfRunningBigApp();
-    if (app <= 0 || app == -1) {
-        snprintf(r.message, sizeof r.message, "LFC: start a game first (big app %#x)", (unsigned)app);
-        goto out;
-    }
-    FILE *t = fopen(LOGFILE, "w");
-    if (!t) { snprintf(r.message, sizeof r.message, "LFC: cannot open log"); goto out; }
-    (void)unlink(STOPFILE);
-    {
-        FILE *pf = fopen(PIDFILE, "w");
-        if (pf) { fprintf(pf, "%d\n", getpid()); fclose(pf); }
-    }
+    lfc_notify_t n;
+    memset(&n, 0, sizeof n);
+    snprintf(n.message, sizeof n.message, "%s", m);
+    sceKernelSendNotificationRequest(0, &n, sizeof n, 0);
+}
+
+static int read_pid(void)
+{
+    FILE *pf = fopen(PIDFILE, "r");
+    int p = 0;
+    if (pf) { if (fscanf(pf, "%d", &p) != 1) p = 0; fclose(pf); }
+    return p;
+}
+
+int lfc_toggle_running(void)
+{
+    struct stat st;
+    const int opid = read_pid();
+    if (opid <= 0 || opid == getpid() || stat(LOGFILE, &st) || time(NULL) - st.st_mtime >= 7)
+        return 0;
+    FILE *sf = fopen(TOGGLEFILE, "w");
+    if (sf) fclose(sf);
+    return 1;
+}
+
+int lfc_start(void)
+{
+    t = fopen(LOGFILE, "w");
+    if (!t) return -1;
+    (void)unlink(TOGGLEFILE);
+    FILE *pf = fopen(PIDFILE, "w");
+    if (pf) { fprintf(pf, "%d\n", getpid()); fclose(pf); }
     hz = (double)sceKernelGetTscFrequency();
-    fprintf(t, "game app id %#x\n", (unsigned)app);
     fprintf(t, "LFC daemon fw %#x tsc %.0f\n", kernel_get_fw_version(), hz);
-    if (!find_regs(t)) { snprintf(r.message, sizeof r.message, "LFC: register check failed, not running"); goto done; }
+    if (!find_regs(t)) { fclose(t); t = NULL; (void)unlink(PIDFILE); return -1; }
+    if (native_lfc(t)) { fclose(t); t = NULL; (void)unlink(PIDFILE); return 1; }
+    fflush(t);
+    return 0;
+}
+
+enum { S_CLOSED, S_TOGGLE, S_TAKEOVER, S_INACTIVE, S_FG };
+
+/* frame generation (ps5-mvfg) times its frames on the refresh while it loads: an LFC lock then caps it for the session
+ * (loaded under a 60 Hz lock it stays at ~60). So while its launcher or payload runs (process names "auto-ps5-mvfg.elf" /
+ * "ps5-mvfg.elf") and its game was started, LFC stands down until the launcher's log says frame generation is running.
+ * Other games are not affected. After that
+ * LFC is allowed (frame generation switched off in the game's menu -> 30 fps -> LFC; switched back on -> the flip rate
+ * rises above the LFC range and LFC lets go by itself). */
+#define FG_LOG "/data/ps5-fg/logs/ps5-fg-auto.txt"
+static int fg_present(void)
+{
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) || !len) return 0;
+    len += len / 4;
+    unsigned char *buf = malloc(len);
+    if (!buf || sysctl(mib, 4, buf, &len, NULL, 0)) { free(buf); return 0; }
+    int found = 0;
+    for (unsigned char *q = buf; !found && q + sizeof(int) <= buf + len;) {
+        const struct kinfo_proc *ki = (const struct kinfo_proc *)q;
+        if (ki->ki_structsize <= 0) break;
+        found = strstr(ki->ki_comm, "ps5-mvfg") || strstr(ki->ki_tdname, "ps5-mvfg");
+        q += ki->ki_structsize;
+    }
+    free(buf);
+    return found;
+}
+/* 1 = frame generation's game is running and frame generation is not running yet (LFC must not touch the refresh) */
+static int fg_loading(void)
+{
+    if (!fg_present()) return 0;
+    FILE *f = fopen(FG_LOG, "r");
+    if (!f) return 0;
+    char b[2048], *last = NULL;
+    if (fseek(f, 0, SEEK_END) == 0) { const long n = ftell(f); (void)fseek(f, n > (long)sizeof b - 1 ? n - (long)sizeof b + 1 : 0, SEEK_SET); }
+    const size_t n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[n] = 0;
+    for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n"))
+        if (strstr(l, "cycle ")) last = l;
+    /* the launcher logs "the game started" only for its own title, then "frame generation loaded" / "... running";
+     * any other game leaves its last line at "armed - waiting for the game launch": LFC as usual there */
+    return last && (strstr(last, "the game started") || strstr(last, "frame generation loaded"));
+}
+
+/* the once-a-second work of the resident payload (the display watch); 0 = no more of it */
+static int (*g_tick)(void);
+static void tick(void) { if (g_tick && !g_tick()) g_tick = NULL; }
+
+/* toggle asked (vrr-on.elf sent again) / another instance, checked about once a second */
+static int stop_reason(void)
+{
+    if (!access(TOGGLEFILE, F_OK)) { (void)unlink(TOGGLEFILE); return S_TOGGLE; }
+    if (read_pid() != getpid()) return S_TAKEOVER;
+    return -1;
+}
+
+/* one game: runs until the game closes, a stop is asked, or VRR is not active (S_INACTIVE, nothing written) */
+static int session(int app)
+{
+    static int logged_inactive;
     const uint32_t ht = rr(R_HT) + 1, vt = rr(R_VT) + 1;
     uint32_t bmin = rr(R_MIN) + 1, bmax = rr(R_MAX) + 1;
     const uint32_t ctl = rr(R_CTL);
-    fprintf(t, "OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x\n", ht, vt, bmin, bmax, ctl);
     if (ht < 200 || vt < 200 || !sane(bmin, bmax) || bmin >= bmax || (ctl & 3) != 3) {
-        fprintf(t, "OTG0 signature not sane or VRR not active, not running\n");
-        snprintf(r.message, sizeof r.message, "LFC: VRR not active or registers unexpected");
-        goto done;
+        if (logged_inactive != app) {
+            fprintf(t, "game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x: VRR not active, waiting\n", (unsigned)app, ht, vt,
+                    bmin, bmax, ctl);
+            fflush(t);
+            logged_inactive = app;
+        }
+        return S_INACTIVE;
     }
+    logged_inactive = 0;
+    if (fg_loading()) return S_FG;
+    fprintf(t, "game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x, LFC armed\n", (unsigned)app, ht, vt, bmin, bmax, ctl);
     fflush(t);
-    note("LFC on (VRR low framerate compensation)");
 
     double tpl = 0;                         /* TSC ticks per line */
     uint64_t fl[6] = {0};                   /* last flip TSCs */
-    int nfl = 0, active = 0, foreign = 0, switches = 0, writes = 0;
+    int nfl = 0, active = 0, foreign = 0, switches = 0, writes = 0, rc = S_CLOSED;
     uint32_t cur = 0, last_frame = rr(R_FRAME), surf[NHUBP], hits[NHUBP] = {0}, prev_hits[NHUBP] = {0};
     int game = -1;
     for (int n = 0; n < NHUBP; n++) surf[n] = rr(R_SURF(n));
     uint64_t next_pick = sceKernelReadTsc() + (uint64_t)hz, next_check = next_pick;
-    const char *why = "stopped";
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
     double flast = 0, favg = 0;
@@ -236,17 +363,15 @@ int main(void)
         }
         if (now >= next_check) {
             next_check = now + (uint64_t)hz;
-            if (!access(STOPFILE, F_OK)) { why = "stop requested"; break; }
-            if (sceSystemServiceGetAppIdOfRunningBigApp() != app) { why = "game closed"; break; }
-            {
-                FILE *pf = fopen(PIDFILE, "r");
-                int p = 0;
-                if (pf) { if (fscanf(pf, "%d", &p) != 1) p = 0; fclose(pf); }
-                if (p != getpid()) { why = "another instance took over"; break; }
-            }
+            tick();
+            const int sr = stop_reason();
+            if (sr >= 0) { rc = sr; break; }
+            if (sceSystemServiceGetAppIdOfRunningBigApp() != app) { rc = S_CLOSED; break; }
+            if (fg_loading()) { rc = S_FG; break; }
         }
         if (now >= next_status) {
             next_status = now + (uint64_t)(5 * hz);
+            if (ftell(t) > (1 << 20)) { fclose(t); t = fopen(LOGFILE, "w"); if (!t) { rc = S_TAKEOVER; break; } }
             fprintf(t, "status: %s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d\n",
                     active ? "LFC" : "VRR", foreign ? " (hands off)" : "", game, game >= 0 ? prev_hits[game] : 0, flast, flast * tpl * 1000 / hz, cur,
                     cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes);
@@ -255,19 +380,47 @@ int main(void)
         usleep(500);
     }
     if (!foreign) set_range(bmin, bmax);
-    fprintf(t, "%s, registers %u/%u\n", why, rr(R_MIN) + 1, rr(R_MAX) + 1);
-    snprintf(r.message, sizeof r.message, "LFC off: %s", why);
-    (void)unlink(STOPFILE);
-done:
-    fclose(t);
-    {
-        FILE *pf = fopen(PIDFILE, "r");
-        int p = 0;
-        if (pf) { if (fscanf(pf, "%d", &p) != 1) p = 0; fclose(pf); }
-        if (p == getpid()) (void)unlink(PIDFILE);
+    if (t) {
+        fprintf(t, "%s, registers %u/%u\n", rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
+                    : rc == S_FG ? "frame generation loading, LFC stands down" : "game closed",
+                rr(R_MIN) + 1, rr(R_MAX) + 1);
+        fflush(t);
     }
-out:
-    printf("%s\n", r.message);
-    sceKernelSendNotificationRequest(0, &r, sizeof r, 0);
-    return 0;
+    return rc;
+}
+
+void lfc_run(int (*every_second)(void))
+{
+    int rc = S_TAKEOVER, fg_logged = 0, on = 1;
+    g_tick = every_second;
+    for (;;) {
+        const int sr = stop_reason();
+        if (sr == S_TOGGLE) {
+            on = !on;
+            fprintf(t, "LFC turned %s\n", on ? "on" : "off");
+            fflush(t);
+            note(on ? "LFC on." : "LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
+        } else if (sr >= 0) {
+            rc = sr;
+            break;
+        }
+        const int app = on ? sceSystemServiceGetAppIdOfRunningBigApp() : 0;
+        if (app > 0 && app != -1) {
+            rc = session(app);
+            if (rc == S_TAKEOVER || !t) break;
+            if (rc == S_TOGGLE) {
+                on = 0;
+                fprintf(t, "LFC turned off\n");
+                note("LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
+            }
+            if (rc == S_FG && !fg_logged) { fprintf(t, "frame generation loading: LFC stands down until it runs\n"); fflush(t); }
+            fg_logged = rc == S_FG;
+        }
+        (void)utimes(LOGFILE, NULL); /* heartbeat: a running daemon is one whose log changed in the last 7 s */
+        usleep(1000000);
+        tick();
+    }
+    if (t) { fprintf(t, "exit: %s\n", rc == S_TAKEOVER ? "another instance took over" : "stopped"); fclose(t); }
+    (void)unlink(TOGGLEFILE);
+    if (read_pid() == getpid()) (void)unlink(PIDFILE);
 }

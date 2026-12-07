@@ -24,6 +24,7 @@
 #include <ps5/kernel.h>
 #include "find/find.h"
 #include "profiles.h"
+#include "lfc/lfcd.h"
 
 int probe_dump(pid_t pid); /* probe.c */
 
@@ -404,16 +405,30 @@ static int watcher_running(void)
     proc_name(pid, it, sizeof it);
     return it[0] && !strcmp(me, it);
 }
-static void watch(uint64_t sink, const uint8_t first[MON_LEN])
+/* let the sender's connection close: the payload keeps running */
+static void detach(void)
+{
+    fflush(stdout);
+    const int nul = open("/dev/null", O_RDWR);
+    if (nul >= 0) {
+        dup2(nul, 0), dup2(nul, 1), dup2(nul, 2);
+        if (nul > 2)
+            close(nul);
+    }
+}
+static uint64_t w_sink;
+static uint8_t w_shown[MON_LEN], w_last[MON_LEN];
+/* 1 = this payload is the display watcher (watch_tick once a second from now on) */
+static int watch_start(uint64_t sink, const uint8_t first[MON_LEN])
 {
     struct stat st;
     if (!stat(NOWATCH, &st)) {
         say("  display watch: off (" NOWATCH ")\n");
-        return;
+        return 0;
     }
     if (watcher_running()) {
         say("  display watch: already running\n");
-        return;
+        return 0;
     }
     mkdir(STATEDIR, 0755);
     FILE *pf = fopen(WATCHPID, "w");
@@ -424,41 +439,40 @@ static void watch(uint64_t sink, const uint8_t first[MON_LEN])
     char me[24];
     proc_name(getpid(), me, sizeof me);
     say("  display watch: on (pid %d, %s)\n", getpid(), me);
-    /* let the sender's connection close: the watcher keeps running */
-    fflush(stdout);
-    const int nul = open("/dev/null", O_RDWR);
-    if (nul >= 0) {
-        dup2(nul, 0), dup2(nul, 1), dup2(nul, 2);
-        if (nul > 2)
-            close(nul);
+    w_sink = sink;
+    memcpy(w_shown, first, MON_LEN);
+    memcpy(w_last, first, MON_LEN);
+    return 1;
+}
+/* one reading, about once a second; 0 = stop watching */
+static int watch_tick(void)
+{
+    uint8_t now[MON_LEN];
+    if (mon_read(w_sink, now)) {
+        say("  display watch: SceSysAvControl unreadable, stopping\n");
+        return 0;
     }
-    uint8_t shown[MON_LEN], last[MON_LEN], now[MON_LEN];
-    memcpy(shown, first, MON_LEN);
-    memcpy(last, first, MON_LEN);
-    for (;;) {
-        sleep(1);
-        if (mon_read(sink, now)) {
-            say("  display watch: SceSysAvControl unreadable, stopping\n");
-            break;
-        }
-        const int held = !memcmp(now, last, MON_LEN);
-        memcpy(last, now, MON_LEN);
-        if (!held || !memcmp(now, shown, MON_LEN))
-            continue;
-        memcpy(shown, now, MON_LEN);
-        const mon_t m = mon_parse(now);
-        char name[48];
-        mon_name(&m, name, sizeof name);
-        say("  display watch: changed, now FreeSync %d HDMI 2.1 VRR %d (%s)\n", m.fs, m.hdmi, name[0] ? name : "no VRR");
-        if (name[0])
-            notify("VRR on (%s).", name);
-        else
-            notify("VRR: this display reports no FreeSync or HDMI 2.1 VRR.\nTurn FreeSync on in the monitor's own menu if it has it.");
-    }
+    const int held = !memcmp(now, w_last, MON_LEN);
+    memcpy(w_last, now, MON_LEN);
+    if (!held || !memcmp(now, w_shown, MON_LEN))
+        return 1;
+    memcpy(w_shown, now, MON_LEN);
+    const mon_t m = mon_parse(now);
+    char name[48];
+    mon_name(&m, name, sizeof name);
+    say("  display watch: changed, now FreeSync %d HDMI 2.1 VRR %d (%s)\n", m.fs, m.hdmi, name[0] ? name : "no VRR");
+    if (name[0])
+        notify("VRR on (%s).", name);
+    else
+        notify("VRR: this display reports no FreeSync or HDMI 2.1 VRR.\nTurn FreeSync on in the monitor's own menu if it has it.");
+    return 1;
 }
 
 int main(void)
 {
+    /* sent again while vrr-on runs with LFC: that one turns LFC off (or back on) and says so; VRR stays on */
+    if (!CHECK && lfc_toggle_running())
+        return 0;
     struct stat lst;
     g_out = fopen(LOG, CHECK || (!stat(LOG, &lst) && lst.st_size > LOG_MAX) ? "w" : "a");
     const uint32_t fwfull = kernel_get_fw_version();
@@ -590,14 +604,30 @@ int main(void)
         if (name[0])
             snprintf(what, sizeof what, " (%s)", name);
     }
-    notify("VRR on%s.\n%s", what,
+    /* stays resident: LFC (low framerate compensation: below the VRR range, frames repeat evenly) and the display
+     * watch, in one loop */
+    const int lrc = lfc_start(), lfc = lrc == 0;
+    say("  LFC: %s\n", lfc ? "on (log /data/vrr-lfcd.txt)"
+                       : lrc > 0 ? "not needed, this firmware has its own LFC"
+                                 : "register check failed, not running");
+    notify("VRR on%s%s.\n%s", what, lfc ? " + LFC" : "",
            kflag_ok ? "Launch your game (restart it if it's already running)."
                     : "Launch your game; if VRR is not active, restart the game once.");
+    int watching = 0;
     if (pf && pf->sink) {
         uint8_t raw[MON_LEN];
         if (!mon_read(pf->sink, raw))
-            watch(pf->sink, raw);
+            watching = watch_start(pf->sink, raw);
     }
+    if (lfc || watching)
+        detach();
+    if (lfc)
+        lfc_run(watching ? watch_tick : NULL);
+    else
+        while (watching) {
+            sleep(1);
+            watching = watch_tick();
+        }
     if (g_out)
         fclose(g_out);
     return 0;
