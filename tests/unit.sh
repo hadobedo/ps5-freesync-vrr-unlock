@@ -4,6 +4,7 @@
 #  - the x86-64 length decoder (src/find/lde.c) against objdump: decodes the .text of x86-64 ELF files and checks
 #    that every instruction start matches objdump's. Without arguments it checks the test's own build of the finders
 #    and /bin/sh; data embedded in .text (hand-written assembly, crypto tables) makes other files differ for that reason.
+#  - when LFC polls slowly (src/lfc/idle.h, tests/hostidle.c).
 # Needs cc, readelf and objdump (binutils).
 #   tests/unit.sh [<elf file>...]
 set -e
@@ -38,4 +39,7 @@ for f in "$@"; do
         fail=1
     fi
 done
+echo
+${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostidle" tests/hostidle.c
+"$OUT/hostidle" || fail=1
 [ "$fail" = 0 ] && echo "PASS" || { echo "FAIL"; exit 1; }

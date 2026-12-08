@@ -12,7 +12,7 @@
  * Firmware with its own LFC (its strings in kernel data, see native_lfc): runs anyway (Sony's may not cover FreeSync
  * over HDMI, and how it is switched on is not known); /data/ps5-vrr-unlock/lfc-native leaves it to Sony's instead.
  *
- * Loop (~1.5 kHz):
+ * Loop (~1.5 kHz; 50 Hz while the frame time is well inside the range, see idle.h):
  *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97).
  *   - flip = change of the primary surface address of the HUBP that changes most (the animating plane; on 4.51 the
  *     game is HUBP1, 3840x2160 source, UI is HUBP0); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include "lfcd.h"
 #include <ps5/kernel.h>
+#include "idle.h"
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
@@ -282,89 +283,111 @@ static int session(int app)
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
     double flast = 0, favg = 0;
-    uint64_t fl_used = 0;
+    uint64_t fl_used = 0, calm_since = 0;
+    int idle = 0, idles = 0;
     for (;;) {
         const uint64_t now = sceKernelReadTsc();
-        /* refresh: calibrate ticks per line from the hardware's own line count of the last refresh */
-        const uint32_t fr = rr(R_FRAME);
-        if (fr != last_frame) {
-            const uint32_t lines = rr(R_LAST) >> 16;
-            if (fr == last_frame + 1 && lines >= bmin && lines <= bmax + 2) {
-                const double v = (double)(now - last_frame_tsc) / lines;
-                tpl = tpl ? tpl * 0.95 + v * 0.05 : v;
-            }
-            last_frame = fr;
+        /* the slow poll (idle.h): only the line count of the last refresh and the range, until one of them says wake */
+        if (idle && lfc_idle_wake(rr(R_LAST) >> 16, bmin, bmax, rr(R_MIN) + 1, rr(R_MAX) + 1)) {
+            idle = 0;
+            nfl = 0;
+            favg = 0;
+            calm_since = 0;
+            for (int n = 0; n < NHUBP; n++) { surf[n] = rr(R_SURF(n)); hits[n] = 0; }
+            next_pick = now + (uint64_t)hz;
+            last_frame = rr(R_FRAME);
             last_frame_tsc = now;
         }
-        /* flip: surface address change on the animating plane (re-picked every second) */
-        for (int n = 0; n < NHUBP; n++) {
-            const uint32_t a = rr(R_SURF(n));
-            if (a == surf[n]) continue;
-            surf[n] = a;
-            hits[n]++;
-            if (n == game) {
-                memmove(fl, fl + 1, 5 * sizeof fl[0]);
-                fl[5] = now;
-                if (nfl < 6) nfl++;
+        if (!idle) {
+            /* refresh: calibrate ticks per line from the hardware's own line count of the last refresh */
+            const uint32_t fr = rr(R_FRAME);
+            if (fr != last_frame) {
+                const uint32_t lines = rr(R_LAST) >> 16;
+                if (fr == last_frame + 1 && lines >= bmin && lines <= bmax + 2) {
+                    const double v = (double)(now - last_frame_tsc) / lines;
+                    tpl = tpl ? tpl * 0.95 + v * 0.05 : v;
+                }
+                last_frame = fr;
+                last_frame_tsc = now;
             }
-        }
-        if (now >= next_pick) {
-            next_pick = now + (uint64_t)hz;
-            int best = -1;
-            for (int n = 0; n < NHUBP; n++)
-                if (hits[n] >= 5 && (best < 0 || hits[n] > hits[best])) best = n;
-            if (best != game) { game = best; nfl = 0; favg = 0; }
-            memcpy(prev_hits, hits, sizeof hits);
-            memset(hits, 0, sizeof hits);
-        }
-        /* ownership check */
-        const uint32_t mn = rr(R_MIN) + 1, mx = rr(R_MAX) + 1;
-        const int ours = active ? (mn == cur && mx == cur) : (mn == bmin && mx == bmax);
-        if (!ours) {
-            if (!foreign) { fprintf(t, "registers changed to %u/%u by someone else, hands off\n", mn, mx); fflush(t); }
-            if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; }
-            else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx) {
-                bmin = mn; bmax = mx; foreign = 0; nfl = 0;
-                fprintf(t, "new baseline %u/%u\n", bmin, bmax); fflush(t);
+            /* flip: surface address change on the animating plane (re-picked every second) */
+            for (int n = 0; n < NHUBP; n++) {
+                const uint32_t a = rr(R_SURF(n));
+                if (a == surf[n]) continue;
+                surf[n] = a;
+                hits[n]++;
+                if (n == game) {
+                    memmove(fl, fl + 1, 5 * sizeof fl[0]);
+                    fl[5] = now;
+                    if (nfl < 6) nfl++;
+                }
             }
-        } else if (!foreign && tpl > 0) {
-            /* frame time in lines: median of the last 3 intervals */
-            double F = 0;
-            const int stale = game < 0 || (nfl && (double)(now - fl[5]) > 4.0 * bmax * tpl);
-            if (nfl == 6 && !stale) {
-                double iv[5];
-                for (int i = 0; i < 5; i++) iv[i] = (double)(fl[i + 1] - fl[i]);
-                for (int i = 1; i < 5; i++)
-                    for (int j = i; j > 0 && iv[j] < iv[j - 1]; j--) { const double x = iv[j]; iv[j] = iv[j - 1]; iv[j - 1] = x; }
-                const double med = iv[2] / tpl, last_iv = (double)(fl[5] - fl[4]) / tpl;
-                /* smoothed average (~20 frames); a frame more than 40% off the median (hitch) is ignored;
-                   a sustained change (median 25% away from the average) resets it so real fps changes are followed fast */
-                if (!favg || med > favg * 1.25 || med < favg * 0.75) favg = med;
-                else if (fl[5] != fl_used && last_iv > med * 0.6 && last_iv < med * 1.4) favg = favg * 0.95 + last_iv * 0.05;
-                fl_used = fl[5];
-                F = favg;
-                flast = F;
+            if (now >= next_pick) {
+                next_pick = now + (uint64_t)hz;
+                int best = -1;
+                for (int n = 0; n < NHUBP; n++)
+                    if (hits[n] >= 5 && (best < 0 || hits[n] > hits[best])) best = n;
+                if (best != game) { game = best; nfl = 0; favg = 0; }
+                memcpy(prev_hits, hits, sizeof hits);
+                memset(hits, 0, sizeof hits);
             }
-            if (!active && F > 0.92 * bmax) {
-                active = 1;
-                switches++;
-                cur = 0;
-            }
-            if (active && (stale || (F > 0 && F < 0.85 * bmax))) {
-                set_range(bmin, bmax);
-                writes++;
-                active = 0;
-                cur = 0;
-            } else if (active && F > 0) {
-                int k = 1;
-                while (F / k > 0.85 * bmax) k++;
-                uint32_t p = (uint32_t)(F / k + 0.5);
-                if (p < bmin) p = bmin;
-                if (p > bmax) p = bmax;
-                if (!cur || (p > cur ? p - cur : cur - p) * 100 > 3 * cur) {
-                    set_range(p, p);
+            /* ownership check */
+            const uint32_t mn = rr(R_MIN) + 1, mx = rr(R_MAX) + 1;
+            const int ours = active ? (mn == cur && mx == cur) : (mn == bmin && mx == bmax);
+            if (!ours) {
+                if (!foreign) { fprintf(t, "registers changed to %u/%u by someone else, hands off\n", mn, mx); fflush(t); }
+                if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; }
+                else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx) {
+                    bmin = mn; bmax = mx; foreign = 0; nfl = 0;
+                    fprintf(t, "new baseline %u/%u\n", bmin, bmax); fflush(t);
+                }
+            } else if (!foreign && tpl > 0) {
+                /* frame time in lines: median of the last 3 intervals */
+                double F = 0;
+                const int stale = game < 0 || (nfl && (double)(now - fl[5]) > 4.0 * bmax * tpl);
+                if (nfl == 6 && !stale) {
+                    double iv[5];
+                    for (int i = 0; i < 5; i++) iv[i] = (double)(fl[i + 1] - fl[i]);
+                    for (int i = 1; i < 5; i++)
+                        for (int j = i; j > 0 && iv[j] < iv[j - 1]; j--) { const double x = iv[j]; iv[j] = iv[j - 1]; iv[j - 1] = x; }
+                    const double med = iv[2] / tpl, last_iv = (double)(fl[5] - fl[4]) / tpl;
+                    /* smoothed average (~20 frames); a frame more than 40% off the median (hitch) is ignored;
+                       a sustained change (median 25% away from the average) resets it so real fps changes are followed fast */
+                    if (!favg || med > favg * 1.25 || med < favg * 0.75) favg = med;
+                    else if (fl[5] != fl_used && last_iv > med * 0.6 && last_iv < med * 1.4) favg = favg * 0.95 + last_iv * 0.05;
+                    fl_used = fl[5];
+                    F = favg;
+                    flast = F;
+                }
+                if (!lfc_idle_calm(F, bmax, active))
+                    calm_since = 0;
+                else if (!calm_since)
+                    calm_since = now;
+                else if (now - calm_since > (uint64_t)(LFC_IDLE_CALM_S * hz)) {
+                    idle = 1;
+                    idles++;
+                }
+                if (!active && F > 0.92 * bmax) {
+                    active = 1;
+                    switches++;
+                    cur = 0;
+                }
+                if (active && (stale || (F > 0 && F < 0.85 * bmax))) {
+                    set_range(bmin, bmax);
                     writes++;
-                    cur = p;
+                    active = 0;
+                    cur = 0;
+                } else if (active && F > 0) {
+                    int k = 1;
+                    while (F / k > 0.85 * bmax) k++;
+                    uint32_t p = (uint32_t)(F / k + 0.5);
+                    if (p < bmin) p = bmin;
+                    if (p > bmax) p = bmax;
+                    if (!cur || (p > cur ? p - cur : cur - p) * 100 > 3 * cur) {
+                        set_range(p, p);
+                        writes++;
+                        cur = p;
+                    }
                 }
             }
         }
@@ -379,12 +402,12 @@ static int session(int app)
         if (now >= next_status) {
             next_status = now + (uint64_t)(5 * hz);
             if (ftell(t) > (1 << 20)) { fclose(t); t = fopen(LOGFILE, "w"); if (!t) { rc = S_TAKEOVER; break; } }
-            fprintf(t, "status: %s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d\n",
-                    active ? "LFC" : "VRR", foreign ? " (hands off)" : "", game, game >= 0 ? prev_hits[game] : 0, flast, flast * tpl * 1000 / hz, cur,
-                    cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes);
+            fprintf(t, "status: %s%s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d slow polls %d\n",
+                    active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game, game >= 0 ? prev_hits[game] : 0, flast,
+                    flast * tpl * 1000 / hz, cur, cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes, idles);
             fflush(t);
         }
-        usleep(500);
+        usleep(idle ? LFC_IDLE_US : 500);
     }
     if (!foreign) set_range(bmin, bmax);
     if (t) {
