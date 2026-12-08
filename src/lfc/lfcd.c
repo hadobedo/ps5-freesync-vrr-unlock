@@ -253,6 +253,8 @@ static int fg_loading_legacy(void)
      * any other game leaves its last line at "armed - waiting for the game launch": LFC as usual there */
     return last && (strstr(last, "the game started") || strstr(last, "frame generation loaded"));
 }
+/* why the last stand-down was: 1 = an older mvfg launcher's log (no handshake), 0 = the handshake (measuring) */
+static int g_fg_legacy;
 /* 1 = LFC must not touch the refresh now (fghold.h) */
 static int fg_hold(void)
 {
@@ -266,6 +268,7 @@ static int fg_hold(void)
     const int launcher = fg_procs(&other);
     FILE *f = launcher > 0 ? fopen(FG_HANDSHAKE, "r") : NULL;
     if (f) { if (fscanf(f, "%d", &hs) != 1) hs = 0; fclose(f); }
+    g_fg_legacy = !(age >= 0 && age < FG_MEASURING_MAX_S);
     return fg_hold_decide(age, launcher, other, hs, fg_loading_legacy);
 }
 
@@ -444,7 +447,7 @@ static int session(int app)
     lfc_active(0); /* after the range is back: mvfg measures once this is gone */
     if (t) {
         fprintf(t, "%s, registers %u/%u\n", rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
-                    : rc == S_FG ? "frame generation measuring the refresh, LFC stands down" : "game closed",
+                    : rc == S_FG ? (g_fg_legacy ? "frame generation loading (an older mvfg), LFC stands down" : "frame generation measuring the refresh, LFC stands down") : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
         fflush(t);
     }
@@ -475,7 +478,7 @@ void lfc_run(int (*every_second)(void))
                 fprintf(t, "LFC turned off\n");
                 note("LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
             }
-            if (rc == S_FG && !fg_logged) { fprintf(t, "frame generation measuring the refresh (an older mvfg: loading): LFC stands down\n"); fflush(t); }
+            if (rc == S_FG && !fg_logged) { fprintf(t, g_fg_legacy ? "frame generation loading (an older mvfg): LFC stands down until it runs\n" : "frame generation measuring the refresh: LFC stands down until it is done\n"); fflush(t); }
             fg_logged = rc == S_FG;
         }
         (void)utimes(LOGFILE, NULL); /* heartbeat: a running daemon is one whose log changed in the last 7 s */
