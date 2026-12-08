@@ -21,7 +21,7 @@
  *   - frame time < 0.85 x MAX (multiplier would be 1), or no flip for 4 x MAX -> baseline written back (VRR as the driver set it).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
  *     are stable for 2 s, takes them as the new baseline.
- *   - frame generation (ps5-mvfg) loading -> stands down (baseline restored), see fg_loading.
+ *   - frame generation (ps5-mvfg) measuring the refresh -> stands down (baseline restored), see fghold.h / fg_hold.
  *   - game (big app) closes -> baseline restored, waits for the next game. Status every 5 s in /data/vrr-lfcd.txt.
  * Part of vrr-on.elf: after VRR is turned on the payload stays resident (lfc_start + lfc_run; the display watch runs in
  * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
@@ -37,6 +37,7 @@
 #include <sys/user.h>
 #include <stdlib.h>
 #include "lfcd.h"
+#include "fghold.h"
 #include <ps5/kernel.h>
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
@@ -61,6 +62,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define LFC_NATIVE "/data/ps5-vrr-unlock/lfc-native"
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
+#define LFC_ACTIVE "/data/ps5-vrr-unlock/lfc-active" /* there while LFC is armed for a game (fghold.h) */
 
 static uint64_t regs, g_pml4, g_dmap;
 static double hz;
@@ -163,6 +165,15 @@ static int read_pid(void)
     return p;
 }
 
+/* LFC_ACTIVE: made when a game's LFC is armed, touched about once a second, removed once the range is back */
+static void lfc_active(int on)
+{
+    if (!on) { (void)unlink(LFC_ACTIVE); return; }
+    (void)mkdir("/data/ps5-vrr-unlock", 0755);
+    FILE *f = fopen(LFC_ACTIVE, "w");
+    if (f) { fprintf(f, "%d\n", getpid()); fclose(f); }
+}
+
 int lfc_toggle_running(void)
 {
     struct stat st;
@@ -179,6 +190,7 @@ int lfc_start(void)
     t = fopen(LOGFILE, "w");
     if (!t) return -1;
     (void)unlink(TOGGLEFILE);
+    lfc_active(0); /* one left by a run that ended without its cleanup (a reboot ends it too) */
     FILE *pf = fopen(PIDFILE, "w");
     if (pf) { fprintf(pf, "%d\n", getpid()); fclose(pf); }
     hz = (double)sceKernelGetTscFrequency();
@@ -196,35 +208,37 @@ int lfc_start(void)
 
 enum { S_CLOSED, S_TOGGLE, S_TAKEOVER, S_INACTIVE, S_FG };
 
-/* frame generation (ps5-mvfg) times its frames on the refresh while it loads: an LFC lock then caps it for the session
- * (loaded under a 60 Hz lock it stays at ~60). So while its launcher or payload runs (process names "auto-ps5-mvfg.elf" /
- * "ps5-mvfg.elf") and its game was started, LFC stands down until the launcher's log says frame generation is running.
- * Other games are not affected. After that
- * LFC is allowed (frame generation switched off in the game's menu -> 30 fps -> LFC; switched back on -> the flip rate
- * rises above the LFC range and LFC lets go by itself). */
+/* frame generation (ps5-mvfg): the handshake is in fghold.h. Before it, LFC read the launcher's log; that is kept for an
+ * mvfg launcher that does not speak the handshake (fg_loading_legacy): from its game's start until the launcher's log
+ * says frame generation is running (process names "auto-ps5-mvfg.elf" / "ps5-mvfg.elf"). Other games are not affected. */
+#define FG_MEASURING "/data/ps5-fg/state/measuring"
+#define FG_HANDSHAKE "/data/ps5-fg/state/lfc-handshake"
 #define FG_LOG "/data/ps5-fg/logs/ps5-fg-auto.txt"
-static int fg_present(void)
+/* the running mvfg launcher's pid (0: none); *other = another mvfg payload runs */
+static int fg_procs(int *other)
 {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t len = 0;
+    *other = 0;
     if (sysctl(mib, 4, NULL, &len, NULL, 0) || !len) return 0;
     len += len / 4;
     unsigned char *buf = malloc(len);
     if (!buf || sysctl(mib, 4, buf, &len, NULL, 0)) { free(buf); return 0; }
-    int found = 0;
-    for (unsigned char *q = buf; !found && q + sizeof(int) <= buf + len;) {
+    int launcher = 0;
+    for (unsigned char *q = buf; q + sizeof(int) <= buf + len;) {
         const struct kinfo_proc *ki = (const struct kinfo_proc *)q;
         if (ki->ki_structsize <= 0) break;
-        found = strstr(ki->ki_comm, "ps5-mvfg") || strstr(ki->ki_tdname, "ps5-mvfg");
+        if (strstr(ki->ki_comm, "auto-ps5-mvfg") || strstr(ki->ki_tdname, "auto-ps5-mvfg"))
+            launcher = ki->ki_pid;
+        else if (strstr(ki->ki_comm, "ps5-mvfg") || strstr(ki->ki_tdname, "ps5-mvfg"))
+            *other = 1;
         q += ki->ki_structsize;
     }
     free(buf);
-    return found;
+    return launcher;
 }
-/* 1 = frame generation's game is running and frame generation is not running yet (LFC must not touch the refresh) */
-static int fg_loading(void)
+static int fg_loading_legacy(void)
 {
-    if (!fg_present()) return 0;
     FILE *f = fopen(FG_LOG, "r");
     if (!f) return 0;
     char b[2048], *last = NULL;
@@ -237,6 +251,21 @@ static int fg_loading(void)
     /* the launcher logs "the game started" only for its own title, then "frame generation loaded" / "... running";
      * any other game leaves its last line at "armed - waiting for the game launch": LFC as usual there */
     return last && (strstr(last, "the game started") || strstr(last, "frame generation loaded"));
+}
+/* 1 = LFC must not touch the refresh now (fghold.h) */
+static int fg_hold(void)
+{
+    struct stat st;
+    long age = -1;
+    if (!stat(FG_MEASURING, &st)) {
+        age = (long)(time(NULL) - st.st_mtime);
+        if (age < 0) age = 0; /* the clock went back: count it as new, FG_MEASURING_MAX_S still ends it */
+    }
+    int other = 0, hs = 0;
+    const int launcher = fg_procs(&other);
+    FILE *f = launcher > 0 ? fopen(FG_HANDSHAKE, "r") : NULL;
+    if (f) { if (fscanf(f, "%d", &hs) != 1) hs = 0; fclose(f); }
+    return fg_hold_decide(age, launcher, other, hs, fg_loading_legacy);
 }
 
 /* the once-a-second work of the resident payload (the display watch); 0 = no more of it */
@@ -268,9 +297,10 @@ static int session(int app)
         return S_INACTIVE;
     }
     logged_inactive = 0;
-    if (fg_loading()) return S_FG;
+    if (fg_hold()) return S_FG;
     fprintf(t, "game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x, LFC armed\n", (unsigned)app, ht, vt, bmin, bmax, ctl);
     fflush(t);
+    lfc_active(1);
 
     double tpl = 0;                         /* TSC ticks per line */
     uint64_t fl[6] = {0};                   /* last flip TSCs */
@@ -374,7 +404,8 @@ static int session(int app)
             const int sr = stop_reason();
             if (sr >= 0) { rc = sr; break; }
             if (sceSystemServiceGetAppIdOfRunningBigApp() != app) { rc = S_CLOSED; break; }
-            if (fg_loading()) { rc = S_FG; break; }
+            if (fg_hold()) { rc = S_FG; break; }
+            (void)utimes(LFC_ACTIVE, NULL);
         }
         if (now >= next_status) {
             next_status = now + (uint64_t)(5 * hz);
@@ -387,9 +418,10 @@ static int session(int app)
         usleep(500);
     }
     if (!foreign) set_range(bmin, bmax);
+    lfc_active(0); /* after the range is back: mvfg measures once this is gone */
     if (t) {
         fprintf(t, "%s, registers %u/%u\n", rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
-                    : rc == S_FG ? "frame generation loading, LFC stands down" : "game closed",
+                    : rc == S_FG ? "frame generation measuring the refresh, LFC stands down" : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
         fflush(t);
     }
@@ -420,7 +452,7 @@ void lfc_run(int (*every_second)(void))
                 fprintf(t, "LFC turned off\n");
                 note("LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
             }
-            if (rc == S_FG && !fg_logged) { fprintf(t, "frame generation loading: LFC stands down until it runs\n"); fflush(t); }
+            if (rc == S_FG && !fg_logged) { fprintf(t, "frame generation measuring the refresh (an older mvfg: loading): LFC stands down\n"); fflush(t); }
             fg_logged = rc == S_FG;
         }
         (void)utimes(LOGFILE, NULL); /* heartbeat: a running daemon is one whose log changed in the last 7 s */
@@ -429,5 +461,6 @@ void lfc_run(int (*every_second)(void))
     }
     if (t) { fprintf(t, "exit: %s\n", rc == S_TAKEOVER ? "another instance took over" : "stopped"); fclose(t); }
     (void)unlink(TOGGLEFILE);
+    lfc_active(0);
     if (read_pid() == getpid()) (void)unlink(PIDFILE);
 }
