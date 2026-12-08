@@ -1,6 +1,7 @@
 #!/bin/sh
 # Host tests that need no console memory (tests/run.sh needs vrr-probe copies):
 #  - the finders (src/find) on a small hand-made process image (tests/synthfind.c);
+#  - when LFC stands down for ps5-mvfg's frame generation (src/lfc/fghold.h, tests/hostfghold.c);
 #  - the x86-64 length decoder (src/find/lde.c) against objdump: decodes the .text of x86-64 ELF files and checks
 #    that every instruction start matches objdump's. Without arguments it checks the test's own build of the finders
 #    and /bin/sh; data embedded in .text (hand-written assembly, crypto tables) makes other files differ for that reason.
@@ -13,8 +14,11 @@ mkdir -p "$OUT"
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostlde" tests/hostlde.c src/find/lde.c
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostfind" tests/hostfind.c src/find/find.c src/find/lde.c
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/synthfind" tests/synthfind.c src/find/find.c src/find/lde.c
+${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostfghold" tests/hostfghold.c
 fail=0
 "$OUT/synthfind" || fail=1
+echo
+"$OUT/hostfghold" || fail=1
 echo
 [ $# -gt 0 ] || set -- "$OUT/hostfind" "$(readlink -f /bin/sh)"
 for f in "$@"; do
