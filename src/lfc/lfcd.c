@@ -14,14 +14,16 @@
  *
  * Loop (~1.5 kHz; 50 Hz while the frame time is well inside the range, see idle.h):
  *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97).
- *   - flip = change of the primary surface address of the HUBP that changes most (the animating plane; on 4.51 the
- *     game is HUBP1, 3840x2160 source, UI is HUBP0); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
+ *   - flip = change of the primary surface address of the animating plane (on 4.51 the game is HUBP1, 3840x2160
+ *     source, UI is HUBP0), kept until it stops flipping or another plane leads for 3 s (plane.h); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
  *   - frame time > 0.92 x baseline MAX -> LFC on: k = smallest with F/k <= 0.85 x MAX, MIN = MAX = MID = F/k
  *     (clamped to the baseline range), rewritten when the target moves > 3%.
  *   - frame time < 0.85 x MAX (multiplier would be 1), or no flip for 4 x MAX -> baseline written back (VRR as the driver set it).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
  *     are stable for 2 s, takes them as the new baseline.
  *   - frame generation (ps5-mvfg) measuring the refresh -> stands down (baseline restored), see fghold.h / fg_hold.
+ *     While frame generation runs, LFC locks only once the low frame time has lasted 3 s (fghold.h, lfc_may_engage).
+ *   - every LFC on / off / held and plane change is logged with the console's time of day.
  *   - game (big app) closes -> baseline restored, waits for the next game. Status every 5 s in /data/vrr-lfcd.txt.
  * Part of vrr-on.elf: after VRR is turned on the payload stays resident (lfc_start + lfc_run; the display watch runs in
  * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
@@ -40,6 +42,7 @@
 #include "fghold.h"
 #include <ps5/kernel.h>
 #include "idle.h"
+#include "plane.h"
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
@@ -150,6 +153,15 @@ static int native_lfc(FILE *t)
 static int sane(uint32_t mn, uint32_t mx) { return mn >= 200 && mx >= mn && mx < 0x7fff; }
 
 static FILE *t;
+/* the console's local time of day for log lines (the log is compared with what is seen on the screen) */
+static const char *ts(void)
+{
+    static char b[16];
+    const time_t now = time(NULL);
+    struct tm tm;
+    if (!localtime_r(&now, &tm) || !strftime(b, sizeof b, "%H:%M:%S", &tm)) snprintf(b, sizeof b, "--:--:--");
+    return b;
+}
 static void note(const char *m)
 {
     lfc_notify_t n;
@@ -238,7 +250,9 @@ static int fg_procs(int *other)
     free(buf);
     return launcher;
 }
-static int fg_loading_legacy(void)
+/* the mvfg launcher's last "cycle" line: 0 = none / armed / closed, 1 = the game started or frame generation loaded
+ * (loading), 2 = frame generation running */
+static int fg_log_state(void)
 {
     FILE *f = fopen(FG_LOG, "r");
     if (!f) return 0;
@@ -251,8 +265,14 @@ static int fg_loading_legacy(void)
         if (strstr(l, "cycle ")) last = l;
     /* the launcher logs "the game started" only for its own title, then "frame generation loaded" / "... running";
      * any other game leaves its last line at "armed - waiting for the game launch": LFC as usual there */
-    return last && (strstr(last, "the game started") || strstr(last, "frame generation loaded"));
+    if (!last) return 0;
+    if (strstr(last, "frame generation running")) return 2;
+    return strstr(last, "the game started") || strstr(last, "frame generation loaded") ? 1 : 0;
 }
+static int fg_loading_legacy(void) { return fg_log_state() == 1; }
+/* 1 = a frame generation session: an mvfg launcher (or payload) runs and its log says loaded / running (fghold.h,
+ * lfc_may_engage); updated with fg_hold, about once a second */
+static int g_fg_session;
 /* why the last stand-down was: 1 = an older mvfg launcher's log (no handshake), 0 = the handshake (measuring) */
 static int g_fg_legacy;
 /* 1 = LFC must not touch the refresh now (fghold.h) */
@@ -269,6 +289,7 @@ static int fg_hold(void)
     FILE *f = launcher > 0 ? fopen(FG_HANDSHAKE, "r") : NULL;
     if (f) { if (fscanf(f, "%d", &hs) != 1) hs = 0; fclose(f); }
     g_fg_legacy = !(age >= 0 && age < FG_MEASURING_MAX_S);
+    g_fg_session = (launcher > 0 || other) && fg_log_state() >= 1;
     return fg_hold_decide(age, launcher, other, hs, fg_loading_legacy);
 }
 
@@ -302,7 +323,7 @@ static int session(int app)
     }
     logged_inactive = 0;
     if (fg_hold()) return S_FG;
-    fprintf(t, "game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x, LFC armed\n", (unsigned)app, ht, vt, bmin, bmax, ctl);
+    fprintf(t, "%s game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x, LFC armed\n", ts(), (unsigned)app, ht, vt, bmin, bmax, ctl);
     fflush(t);
     lfc_active(1);
 
@@ -316,8 +337,9 @@ static int session(int app)
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
     double flast = 0, favg = 0;
-    uint64_t fl_used = 0, calm_since = 0;
-    int idle = 0, idles = 0;
+    uint64_t fl_used = 0, calm_since = 0, low_since = 0;
+    int idle = 0, idles = 0, held_logged = 0;
+    plane_pick_t pp = {-1, 0};
     for (;;) {
         const uint64_t now = sceKernelReadTsc();
         /* the slow poll (idle.h): only the line count of the last refresh and the range, until one of them says wake */
@@ -357,10 +379,14 @@ static int session(int app)
             }
             if (now >= next_pick) {
                 next_pick = now + (uint64_t)hz;
-                int best = -1;
-                for (int n = 0; n < NHUBP; n++)
-                    if (hits[n] >= 5 && (best < 0 || hits[n] > hits[best])) best = n;
-                if (best != game) { game = best; nfl = 0; favg = 0; }
+                const int best = plane_pick(&pp, game, hits, NHUBP);
+                if (best != game) {
+                    fprintf(t, "%s plane %d -> %d (flips last second:", ts(), game, best);
+                    for (int n = 0; n < NHUBP; n++) fprintf(t, " %u", hits[n]);
+                    fprintf(t, ")\n");
+                    fflush(t);
+                    game = best; nfl = 0; favg = 0;
+                }
                 memcpy(prev_hits, hits, sizeof hits);
                 memset(hits, 0, sizeof hits);
             }
@@ -368,11 +394,11 @@ static int session(int app)
             const uint32_t mn = rr(R_MIN) + 1, mx = rr(R_MAX) + 1;
             const int ours = active ? (mn == cur && mx == cur) : (mn == bmin && mx == bmax);
             if (!ours) {
-                if (!foreign) { fprintf(t, "registers changed to %u/%u by someone else, hands off\n", mn, mx); fflush(t); }
+                if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); fflush(t); }
                 if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; }
                 else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx) {
                     bmin = mn; bmax = mx; foreign = 0; nfl = 0;
-                    fprintf(t, "new baseline %u/%u\n", bmin, bmax); fflush(t);
+                    fprintf(t, "%s new baseline %u/%u\n", ts(), bmin, bmax); fflush(t);
                 }
             } else if (!foreign && tpl > 0) {
                 /* frame time in lines: median of the last 3 intervals */
@@ -400,12 +426,35 @@ static int session(int app)
                     idle = 1;
                     idles++;
                 }
+                /* LFC on: the frame time past 0.92 x MAX; during a frame generation session only once that has lasted
+                   FG_ENGAGE_S (fghold.h: a pause in generation must not lock the refresh under it) */
                 if (!active && F > 0.92 * bmax) {
-                    active = 1;
-                    switches++;
-                    cur = 0;
+                    if (!low_since) low_since = now;
+                    const double low_s = (double)(now - low_since) / hz;
+                    if (lfc_may_engage(low_s, g_fg_session)) {
+                        active = 1;
+                        switches++;
+                        cur = 0;
+                        held_logged = 0;
+                        fprintf(t, "%s LFC on: plane %d frame %.1f ms (%.1f fps)%s\n", ts(), game, F * tpl * 1000 / hz,
+                                hz / (F * tpl), g_fg_session ? ", frame generation session: low for 3 s" : "");
+                        fflush(t);
+                    } else if (!held_logged) {
+                        held_logged = 1;
+                        fprintf(t, "%s LFC held: plane %d frame %.1f ms, frame generation session (waits %.0f s)\n", ts(), game,
+                                F * tpl * 1000 / hz, FG_ENGAGE_S);
+                        fflush(t);
+                    }
+                } else if (!active && F > 0) {
+                    if (low_since && held_logged) { fprintf(t, "%s LFC not needed: frame %.1f ms again\n", ts(), F * tpl * 1000 / hz); fflush(t); }
+                    low_since = 0;
+                    held_logged = 0;
                 }
                 if (active && (stale || (F > 0 && F < 0.85 * bmax))) {
+                    fprintf(t, "%s LFC off: %s\n", ts(), stale ? "no flips on the plane (stale)" : "frame time back inside the range");
+                    if (!stale) fprintf(t, "%s   frame %.1f ms (%.1f fps)\n", ts(), F * tpl * 1000 / hz, hz / (F * tpl));
+                    fflush(t);
+                    low_since = 0;
                     set_range(bmin, bmax);
                     writes++;
                     active = 0;
@@ -436,8 +485,8 @@ static int session(int app)
         if (now >= next_status) {
             next_status = now + (uint64_t)(5 * hz);
             if (ftell(t) > (1 << 20)) { fclose(t); t = fopen(LOGFILE, "w"); if (!t) { rc = S_TAKEOVER; break; } }
-            fprintf(t, "status: %s%s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d slow polls %d\n",
-                    active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game, game >= 0 ? prev_hits[game] : 0, flast,
+            fprintf(t, "%s status: %s%s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d slow polls %d\n",
+                    ts(), active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game, game >= 0 ? prev_hits[game] : 0, flast,
                     flast * tpl * 1000 / hz, cur, cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes, idles);
             fflush(t);
         }
@@ -446,7 +495,7 @@ static int session(int app)
     if (!foreign) set_range(bmin, bmax);
     lfc_active(0); /* after the range is back: mvfg measures once this is gone */
     if (t) {
-        fprintf(t, "%s, registers %u/%u\n", rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
+        fprintf(t, "%s %s, registers %u/%u\n", ts(), rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
                     : rc == S_FG ? (g_fg_legacy ? "frame generation loading (an older mvfg), LFC stands down" : "frame generation measuring the refresh, LFC stands down") : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
         fflush(t);

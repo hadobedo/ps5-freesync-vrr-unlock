@@ -24,6 +24,10 @@ int main(void)
     CHECK(fg_hold_decide(-1, 4242, 0, 777, legacy_yes) == 1, "handshake file of another (old) launcher: the log decides");
     CHECK(fg_hold_decide(-1, 0, 1, 0, legacy_yes) == 1, "ps5-mvfg.elf without the launcher: the log decides");
     CHECK(fg_hold_decide(-1, 0, 1, 0, legacy_no) == 0, "ps5-mvfg.elf without the launcher, log not loading: LFC runs");
+    CHECK(lfc_may_engage(0.0, 0) == 1, "no frame generation session: LFC may lock at once");
+    CHECK(lfc_may_engage(0.5, 1) == 0, "frame generation session, low for 0.5 s (a pause in generation): held");
+    CHECK(lfc_may_engage(2.9, 1) == 0, "frame generation session, low for 2.9 s: held");
+    CHECK(lfc_may_engage(3.0, 1) == 1, "frame generation session, low for 3 s (generation off): LFC may lock");
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails != 0;
 }
