@@ -12,12 +12,15 @@
  * Firmware with its own LFC (its strings in kernel data, see native_lfc): runs anyway (Sony's may not cover FreeSync
  * over HDMI, and how it is switched on is not known); /data/ps5-vrr-unlock/lfc-native leaves it to Sony's instead.
  *
- * Loop (~1.5 kHz; 50 Hz while the frame time is well inside the range, see idle.h):
- *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97).
+ * Loop (~1.5 kHz; 50 Hz while the frame time is well inside the range, see idle.h). Each register read is a kernel
+ * copy (several system calls), so a pass reads only the frame counter and the game plane's surface; the other planes
+ * every LFC_OTHER_PLANES passes, the range every LFC_RANGE_EVERY passes and again just before any write:
+ *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97); the
+ *     first refresh seen after a start or a wake is not timed (its start was not seen).
  *   - flip = change of the primary surface address of the animating plane (on 4.51 the game is HUBP1, 3840x2160
  *     source, UI is HUBP0), kept until it stops flipping or another plane leads for 3 s (plane.h); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
- *   - frame time > 0.92 x baseline MAX -> LFC on: k = smallest with F/k <= 0.85 x MAX, MIN = MAX = MID = F/k
- *     (clamped to the baseline range), rewritten when the target moves > 3%.
+ *   - frame time > 0.92 x baseline MAX -> LFC on: only MAX is lowered (target.h), MIN stays the baseline; MAX is
+ *     rewritten when it moves > 3%. Where no MAX fits, MIN = MAX = baseline MIN (locked) as before.
  *   - frame time < 0.85 x MAX (multiplier would be 1), or no flip for 4 x MAX -> baseline written back (VRR as the driver set it).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
  *     are stable for 2 s, takes them as the new baseline.
@@ -43,6 +46,7 @@
 #include <ps5/kernel.h>
 #include "idle.h"
 #include "plane.h"
+#include "target.h"
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
@@ -67,6 +71,8 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 #define LFC_ACTIVE "/data/ps5-vrr-unlock/lfc-active" /* there while LFC is armed for a game (fghold.h) */
+#define LFC_OTHER_PLANES 4 /* the planes other than the game's: read every this many passes */
+#define LFC_RANGE_EVERY 8  /* MIN / MAX: read every this many passes (and before every write) */
 
 static uint64_t regs, g_pml4, g_dmap;
 static double hz;
@@ -149,6 +155,9 @@ static int native_lfc(FILE *t)
     fprintf(t, "no LFC of the firmware's own (%lu MB of kernel data scanned)\n", (unsigned long)(scanned >> 20));
     return 0;
 }
+
+/* 1 = MIN / MAX are mn / mx (lines) now: checked just before a write, so a mode change is never written over */
+static int range_is(uint32_t mn, uint32_t mx) { return rr(R_MIN) + 1 == mn && rr(R_MAX) + 1 == mx; }
 
 static int sane(uint32_t mn, uint32_t mx) { return mn >= 200 && mx >= mn && mx < 0x7fff; }
 
@@ -338,7 +347,8 @@ static int session(int app)
     uint32_t fmn = 0, fmx = 0;
     double flast = 0, favg = 0;
     uint64_t fl_used = 0, calm_since = 0, low_since = 0;
-    int idle = 0, idles = 0, held_logged = 0;
+    int idle = 0, idles = 0, held_logged = 0, timed = 0; /* timed: last_frame_tsc is a refresh's start */
+    unsigned pass = 0;
     plane_pick_t pp = {-1, 0};
     for (;;) {
         const uint64_t now = sceKernelReadTsc();
@@ -352,21 +362,27 @@ static int session(int app)
             next_pick = now + (uint64_t)hz;
             last_frame = rr(R_FRAME);
             last_frame_tsc = now;
+            timed = 0;
         }
         if (!idle) {
+            pass++;
             /* refresh: calibrate ticks per line from the hardware's own line count of the last refresh */
             const uint32_t fr = rr(R_FRAME);
             if (fr != last_frame) {
                 const uint32_t lines = rr(R_LAST) >> 16;
-                if (fr == last_frame + 1 && lines >= bmin && lines <= bmax + 2) {
+                if (timed && fr == last_frame + 1 && lines >= bmin && lines <= bmax + 2) {
                     const double v = (double)(now - last_frame_tsc) / lines;
                     tpl = tpl ? tpl * 0.95 + v * 0.05 : v;
                 }
                 last_frame = fr;
                 last_frame_tsc = now;
+                timed = 1;
             }
-            /* flip: surface address change on the animating plane (re-picked every second) */
+            /* flip: surface address change on the animating plane (re-picked every second); the other planes are only
+               counted for that pick, so they are read less often */
+            const int others = game < 0 || pass % LFC_OTHER_PLANES == 0;
             for (int n = 0; n < NHUBP; n++) {
+                if (n != game && !others) continue;
                 const uint32_t a = rr(R_SURF(n));
                 if (a == surf[n]) continue;
                 surf[n] = a;
@@ -390,12 +406,14 @@ static int session(int app)
                 memcpy(prev_hits, hits, sizeof hits);
                 memset(hits, 0, sizeof hits);
             }
-            /* ownership check */
-            const uint32_t mn = rr(R_MIN) + 1, mx = rr(R_MAX) + 1;
-            const int ours = active ? (mn == cur && mx == cur) : (mn == bmin && mx == bmax);
+            /* ownership check (every LFC_RANGE_EVERY passes; a write checks again first) */
+            const int check = foreign || pass % LFC_RANGE_EVERY == 0;
+            const uint32_t want = active && cur ? cur : bmax; /* MAX as we left it (cur = 0: not written yet) */
+            const uint32_t mn = check ? rr(R_MIN) + 1 : bmin, mx = check ? rr(R_MAX) + 1 : want;
+            const int ours = mn == bmin && mx == want;
             if (!ours) {
                 if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); fflush(t); }
-                if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; }
+                if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; cur = 0; }
                 else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx) {
                     bmin = mn; bmax = mx; foreign = 0; nfl = 0;
                     fprintf(t, "%s new baseline %u/%u\n", ts(), bmin, bmax); fflush(t);
@@ -455,18 +473,13 @@ static int session(int app)
                     if (!stale) fprintf(t, "%s   frame %.1f ms (%.1f fps)\n", ts(), F * tpl * 1000 / hz, hz / (F * tpl));
                     fflush(t);
                     low_since = 0;
-                    set_range(bmin, bmax);
-                    writes++;
+                    if (range_is(bmin, cur)) { set_range(bmin, bmax); writes++; }
                     active = 0;
                     cur = 0;
                 } else if (active && F > 0) {
-                    int k = 1;
-                    while (F / k > 0.85 * bmax) k++;
-                    uint32_t p = (uint32_t)(F / k + 0.5);
-                    if (p < bmin) p = bmin;
-                    if (p > bmax) p = bmax;
-                    if (!cur || (p > cur ? p - cur : cur - p) * 100 > 3 * cur) {
-                        set_range(p, p);
+                    const uint32_t p = lfc_target_max(F, bmin, bmax);
+                    if ((!cur || (p > cur ? p - cur : cur - p) * 100 > 3 * cur) && range_is(bmin, cur ? cur : bmax)) {
+                        set_range(bmin, p);
                         writes++;
                         cur = p;
                     }
@@ -492,7 +505,7 @@ static int session(int app)
         }
         usleep(idle ? LFC_IDLE_US : 500);
     }
-    if (!foreign) set_range(bmin, bmax);
+    if (!foreign && cur && range_is(bmin, cur)) set_range(bmin, bmax);
     lfc_active(0); /* after the range is back: mvfg measures once this is gone */
     if (t) {
         fprintf(t, "%s %s, registers %u/%u\n", ts(), rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
