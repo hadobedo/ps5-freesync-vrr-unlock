@@ -1,16 +1,16 @@
-/* host test for src/lfc/target.h: the MAX LFC writes for a frame time */
+/* host test for src/lfc/target.h: the range LFC writes for a frame time, the even lock and the window */
 #include <stdio.h>
 #include "../src/lfc/target.h"
 
 static int fails;
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL: %s\n", m); fails++; } else printf("ok: %s\n", m); } while (0)
 
-/* 1 = the frame time lies inside the window the display can show it in: after k - 1 repeats of mx */
-static int centred(double f, uint32_t bmin, uint32_t mx)
+/* 1 = in the window (MIN lo, MAX hi) the frame time lies mid-window: after k - 1 repeats of hi */
+static int centred(double f, uint32_t lo, uint32_t hi)
 {
     for (int k = 2; k < 64; k++) {
-        const double lo = (double)(k - 1) * mx + bmin, hi = (double)k * mx;
-        if (f >= lo && f <= hi) return f - lo > 0.4 * (hi - lo) && hi - f > 0.4 * (hi - lo);
+        const double a = (double)(k - 1) * hi + lo, b = (double)k * hi;
+        if (f >= a && f <= b) return f - a > 0.4 * (b - a) && b - f > 0.4 * (b - a);
     }
     return 0;
 }
@@ -18,27 +18,42 @@ static int centred(double f, uint32_t bmin, uint32_t mx)
 int main(void)
 {
     /* lines for the arithmetic: 1000 lines = 20.8 ms, the 48 Hz refresh */
-    const uint32_t b165 = 291, b120 = 400, b75 = 640, bmax = 1000, b60 = 800;
-    uint32_t mx;
-    mx = lfc_target_max(960, b165, bmax);
-    CHECK(mx > b165 && mx < bmax && centred(960, b165, mx), "50 fps on 48-165 Hz: MAX lowered, frame time mid-window");
-    mx = lfc_target_max(960, b120, bmax);
-    CHECK(mx > b120 && mx < bmax && centred(960, b120, mx), "50 fps on 48-120 Hz: MAX lowered, frame time mid-window");
-    CHECK(lfc_target_max(960, b120, bmax) == 507, "50 fps on 48-120 Hz: MAX = (2F - bmin) / 3");
-    mx = lfc_target_max(1500, b120, bmax);
-    CHECK(mx >= b120 && mx <= bmax && centred(1500, b120, mx), "27.8 fps on 48-120 Hz: two refreshes a frame");
-    mx = lfc_target_max(2400, b120, bmax);
-    CHECK(mx >= b120 && mx <= bmax && centred(2400, b120, mx), "20 fps on 48-120 Hz: three refreshes a frame");
-    mx = lfc_target_max(1500, b75, bmax);
-    CHECK(mx >= b75 && mx <= bmax && centred(1500, b75, mx), "27.8 fps on 48-75 Hz: two refreshes a frame fit");
-    CHECK(lfc_target_max(1100, b75, bmax) == b75, "45 fps on 48-75 Hz: no window fits, locked at 75 Hz as before");
-    CHECK(lfc_target_max(b60 * 1.0, b120, b60) == b120, "60 fps on 60-120 Hz: no room, locked at 120 Hz as before");
+    const uint32_t bmax = 1000, b165 = 291, b120 = 400, b75 = 640, b60_120 = 500;
+    uint32_t lo = 0, hi;
+    /* the even lock */
+    hi = lfc_target(1600, b165, bmax, 0, &lo);
+    CHECK(hi == 800 && lo == 800, "lock, 30 fps on 48-165 Hz: 60 Hz, MIN = MAX");
+    CHECK(lfc_target(960, b165, bmax, 0, &lo) == 480 && lo == 480, "lock, 50 fps on 48-165 Hz: 100 Hz");
+    CHECK(lfc_target(2400, b120, bmax, 0, &lo) == 800, "lock, 20 fps on 48-120 Hz: three refreshes a frame (60 Hz)");
+    CHECK(lfc_target(1500, b75, bmax, 0, &lo) == 750, "lock, 27.8 fps on 48-75 Hz: two refreshes a frame");
+    CHECK(lfc_target(950, b60_120, bmax, 0, &lo) == 0, "lock, 63 fps on 60-120 Hz (inside the range, nothing fits): no LFC");
+    CHECK(lfc_target(1100, b75, bmax, 0, &lo) == b75 && lo == b75, "lock, 45 fps on 48-75 Hz (past the range): locked at 75 Hz");
+    int inside = 1, top = 1;
     for (double f = 920; f < 20000; f += 7) {
-        const uint32_t m = lfc_target_max(f, b120, bmax);
-        if (m < b120 || m > bmax) { CHECK(0, "MAX inside the range for every frame time"); break; }
-        if (f >= 3 * b120 && !centred(f, b120, m)) { CHECK(0, "frame time mid-window whenever a window fits"); break; }
+        hi = lfc_target(f, b120, bmax, 0, &lo);
+        if (hi < b120 || hi > bmax || lo != hi) inside = 0;
+        if (hi > LFC_LOCK_TOP * bmax + 1) top = 0;
     }
-    CHECK(lfc_target_max(1e7, b120, bmax) == bmax, "a frame time past 64 refreshes: the longest refresh");
+    CHECK(inside, "lock: inside the range, MIN = MAX, for every frame time");
+    CHECK(top, "lock: never next to the range's longest refresh");
+    /* the window */
+    hi = lfc_target(960, b120, bmax, 1, &lo);
+    CHECK(hi == 507 && lo == b120 && centred(960, lo, hi), "window, 50 fps on 48-120 Hz: MAX = (2F - MIN) / 3, mid-window");
+    hi = lfc_target(1500, b75, bmax, 1, &lo);
+    CHECK(lo == b75 && hi <= bmax && centred(1500, lo, hi), "window, 27.8 fps on 48-75 Hz: two refreshes a frame fit");
+    CHECK(lfc_target(950, b60_120, bmax, 1, &lo) == 0, "window, 63 fps on 60-120 Hz (inside the range, nothing fits): no LFC");
+    CHECK(lfc_target(1100, b75, bmax, 1, &lo) == b75 && lo == b75, "window, 45 fps on 48-75 Hz (past the range): locked at 75 Hz");
+    int mid = 1;
+    for (double f = 920; f < 20000; f += 7) {
+        hi = lfc_target(f, b120, bmax, 1, &lo);
+        if (hi < b120 || hi > bmax) { mid = 0; break; }
+        if (f >= 3 * b120 && !centred(f, lo, hi)) { mid = 0; break; }
+    }
+    CHECK(mid, "window: inside the range, mid-window whenever a window fits");
+    CHECK(lfc_target(1e7, b120, bmax, 1, &lo) == bmax, "window, a frame time past 64 refreshes: the longest refresh");
+    /* retarget */
+    CHECK(lfc_retarget(800, 0) && !lfc_retarget(820, 800) && lfc_retarget(825, 800) && lfc_retarget(775, 800),
+          "written again only when MAX moves > 3%");
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails != 0;
 }
