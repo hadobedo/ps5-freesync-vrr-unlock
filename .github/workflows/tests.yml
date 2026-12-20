@@ -1,11 +1,19 @@
 # Host tests (no console needed) and a real build of vrr-on.elf and vrr-probe.elf with the PS5 payload SDK.
 # Pushing a version tag (v*) also attaches the two .elf files to that tag's GitHub release, creating it if needed.
+# Actions > tests > Run workflow (on main, with a new tag such as v1.3.5) does the same without git: the tests and the
+# build run, then the tag is made on the tested commit and the release goes up with its files in one step.
 name: tests
 on:
   push: # branches other than main are checked through their pull request
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch: # a release from the browser or the phone
+    inputs:
+      tag:
+        description: 'New release tag on main, e.g. v1.3.5'
+        required: true
+        type: string
 concurrency: # a newer push to a pull request cancels its older run
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -46,7 +54,7 @@ jobs:
             out/vrr-probe.elf
             out/SHA256SUMS
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: host
     runs-on: ubuntu-latest
     permissions:
@@ -59,10 +67,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
         run: |
           # releases are immutable once published: a new one goes up with its files; a draft made by hand
           # gets these files and is published; a published one is left as it is
           t="$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            t="$TAG"
+            if ! [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then   # (the whole input, bash: the default shell here)
+              echo "::error::tag '$t' is not like v1.3.5"; exit 1
+            fi
+            if ! gh api "repos/$GH_REPO/git/ref/tags/$t" > /dev/null 2>&1; then
+              # a new tag: made on the commit just tested and built, together with the release and its files
+              gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --target "$GITHUB_SHA" --generate-notes
+              exit 0
+            fi
+          fi
           if ! gh release view "$t" > /dev/null 2>&1; then
             gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --verify-tag --generate-notes
           elif [ "$(gh release view "$t" --json isDraft -q .isDraft)" = true ]; then
