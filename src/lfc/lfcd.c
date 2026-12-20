@@ -43,6 +43,8 @@
 #include <ps5/kernel.h>
 #include "idle.h"
 #include "plane.h"
+#include "modeguard.h"
+#include "unlockfps.h"
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
@@ -66,6 +68,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define LFC_NATIVE "/data/ps5-vrr-unlock/lfc-native"
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
+#define PREVLOG "/data/vrr-lfcd-prev.txt" /* the boot before's log (a crash's last lines) */
 #define LFC_ACTIVE "/data/ps5-vrr-unlock/lfc-active" /* there while LFC is armed for a game (fghold.h) */
 
 static uint64_t regs, g_pml4, g_dmap;
@@ -75,13 +78,18 @@ static uint64_t rq(uint64_t a) { uint64_t v = 0; if (kptr(a)) (void)kernel_copyo
 static uint32_t rr(uint32_t idx) { uint32_t v = 0; (void)kernel_copyout((intptr_t)(regs + (uint64_t)idx * 4), &v, 4); return v; }
 static void wr(uint32_t idx, uint32_t v) { (void)kernel_copyin(&v, (intptr_t)(regs + (uint64_t)idx * 4), 4); }
 
-/* vtotal range in lines (not minus 1); keeps MIN <= MAX at every step */
-static void set_range(uint32_t mn, uint32_t mx)
+static lfc_mode_t mode_now(void) { lfc_mode_t m = {rr(R_HT) + 1, rr(R_VT) + 1, rr(R_CTL)}; return m; }
+
+/* vtotal range in lines (not minus 1); keeps MIN <= MAX at every step. Only into the mode LFC armed for, over the range
+ * it expects there (modeguard.h): 0 = not written */
+static int set_range_guarded(lfc_mode_t armed, uint32_t want_mn, uint32_t want_mx, uint32_t mn, uint32_t mx)
 {
+    if (!lfc_may_write(armed, mode_now(), rr(R_MIN) + 1, rr(R_MAX) + 1, want_mn, want_mx)) return 0;
     const uint32_t cur_max = rr(R_MAX) + 1;
     if (mn > cur_max) { wr(R_MAX, mx - 1); wr(R_MIN, mn - 1); }
     else { wr(R_MIN, mn - 1); wr(R_MAX, mx - 1); }
     wr(R_MID, mn - 1);
+    return 1;
 }
 
 static int find_regs(FILE *t)
@@ -153,6 +161,8 @@ static int native_lfc(FILE *t)
 static int sane(uint32_t mn, uint32_t mx) { return mn >= 200 && mx >= mn && mx < 0x7fff; }
 
 static FILE *t;
+/* a line that matters after a crash: on the disk at once */
+static void sync_log(void) { if (t) { fflush(t); (void)fsync(fileno(t)); } }
 /* the console's local time of day for log lines (the log is compared with what is seen on the screen) */
 static const char *ts(void)
 {
@@ -200,6 +210,7 @@ int lfc_toggle_running(void)
 
 int lfc_start(void)
 {
+    (void)rename(LOGFILE, PREVLOG);
     t = fopen(LOGFILE, "w");
     if (!t) return -1;
     (void)unlink(TOGGLEFILE);
@@ -228,6 +239,9 @@ enum { S_CLOSED, S_TOGGLE, S_TAKEOVER, S_INACTIVE, S_FG };
 #define FG_HANDSHAKE "/data/ps5-fg/state/lfc-handshake"
 #define FG_LOG "/data/ps5-fg/logs/ps5-fg-auto.txt"
 /* the running mvfg launcher's pid (0: none); *other = another mvfg payload runs */
+static int g_fgng; /* FGNG's loader runs (process name ps5-fg-ng) */
+static int g_unlockfps; /* GTA VI Unlock FPS runs (unlockfps.h) */
+static time_t g_game_t0; /* when lfc_run first saw this game (FGNG's start hold) */
 static int fg_procs(int *other)
 {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
@@ -238,6 +252,8 @@ static int fg_procs(int *other)
     unsigned char *buf = malloc(len);
     if (!buf || sysctl(mib, 4, buf, &len, NULL, 0)) { free(buf); return 0; }
     int launcher = 0;
+    g_fgng = 0;
+    g_unlockfps = 0;
     for (unsigned char *q = buf; q + sizeof(int) <= buf + len;) {
         const struct kinfo_proc *ki = (const struct kinfo_proc *)q;
         if (ki->ki_structsize <= 0) break;
@@ -245,6 +261,10 @@ static int fg_procs(int *other)
             launcher = ki->ki_pid;
         else if (strstr(ki->ki_comm, "ps5-mvfg") || strstr(ki->ki_tdname, "ps5-mvfg"))
             *other = 1;
+        else if (strstr(ki->ki_comm, "ps5-fg-ng") || strstr(ki->ki_tdname, "ps5-fg-ng"))
+            g_fgng = 1;
+        else if (strstr(ki->ki_comm, "unlockfps") || strstr(ki->ki_tdname, "unlockfps"))
+            g_unlockfps = 1;
         q += ki->ki_structsize;
     }
     free(buf);
@@ -289,7 +309,8 @@ static int fg_hold(void)
     FILE *f = launcher > 0 ? fopen(FG_HANDSHAKE, "r") : NULL;
     if (f) { if (fscanf(f, "%d", &hs) != 1) hs = 0; fclose(f); }
     g_fg_legacy = !(age >= 0 && age < FG_MEASURING_MAX_S);
-    g_fg_session = (launcher > 0 || other) && fg_log_state() >= 1;
+    g_fg_session = ((launcher > 0 || other) && fg_log_state() >= 1) || g_fgng;
+    if (fgng_hold(g_fgng, g_game_t0 ? (double)(time(NULL) - g_game_t0) : -1)) { g_fg_legacy = 2; return 1; }
     return fg_hold_decide(age, launcher, other, hs, fg_loading_legacy);
 }
 
@@ -308,23 +329,26 @@ static int stop_reason(void)
 /* one game: runs until the game closes, a stop is asked, or VRR is not active (S_INACTIVE, nothing written) */
 static int session(int app)
 {
-    static int logged_inactive;
+    static int logged_app, logged_state;
+    static lfc_mode_t logged_mode;
     const uint32_t ht = rr(R_HT) + 1, vt = rr(R_VT) + 1;
     uint32_t bmin = rr(R_MIN) + 1, bmax = rr(R_MAX) + 1;
     const uint32_t ctl = rr(R_CTL);
-    if (ht < 200 || vt < 200 || !sane(bmin, bmax) || bmin >= bmax || (ctl & 3) != 3) {
-        if (logged_inactive != app) {
-            fprintf(t, "game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x: VRR not active, waiting\n", (unsigned)app, ht, vt,
-                    bmin, bmax, ctl);
-            fflush(t);
-            logged_inactive = app;
-        }
-        return S_INACTIVE;
+    const int inactive = ht < 200 || vt < 200 || !sane(bmin, bmax) || bmin >= bmax || (ctl & 3) != 3;
+    const int state = inactive ? S_INACTIVE : fg_hold() ? S_FG : 0;
+    lfc_mode_t armed = {ht, vt, ctl};
+    /* Preserve the last sampled mode even if the game never gets past the startup hold. */
+    if (!state || app != logged_app || state != logged_state ||
+        ht != logged_mode.ht || vt != logged_mode.vt || ctl != logged_mode.ctl) {
+        fprintf(t, "%s game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x, %s\n",
+                ts(), (unsigned)app, ht, vt, bmin, bmax, ctl,
+                inactive ? "VRR not active, waiting" : state == S_FG ? "VRR active, LFC waiting for FG" : "LFC armed");
+        sync_log();
+        logged_app = app;
+        logged_state = state;
+        logged_mode = armed;
     }
-    logged_inactive = 0;
-    if (fg_hold()) return S_FG;
-    fprintf(t, "%s game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x, LFC armed\n", ts(), (unsigned)app, ht, vt, bmin, bmax, ctl);
-    fflush(t);
+    if (state) return state;
     lfc_active(1);
 
     double tpl = 0;                         /* TSC ticks per line */
@@ -333,7 +357,7 @@ static int session(int app)
     uint32_t cur = 0, last_frame = rr(R_FRAME), surf[NHUBP], hits[NHUBP] = {0}, prev_hits[NHUBP] = {0};
     int game = -1;
     for (int n = 0; n < NHUBP; n++) surf[n] = rr(R_SURF(n));
-    uint64_t next_pick = sceKernelReadTsc() + (uint64_t)hz, next_check = next_pick;
+    uint64_t next_pick = sceKernelReadTsc() + (uint64_t)hz, next_check = next_pick, next_fast = next_pick;
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
     double flast = 0, favg = 0;
@@ -394,11 +418,12 @@ static int session(int app)
             const uint32_t mn = rr(R_MIN) + 1, mx = rr(R_MAX) + 1;
             const int ours = active ? (mn == cur && mx == cur) : (mn == bmin && mx == bmax);
             if (!ours) {
-                if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); fflush(t); }
+                if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); sync_log(); }
                 if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; }
                 else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx) {
                     bmin = mn; bmax = mx; foreign = 0; nfl = 0;
-                    fprintf(t, "%s new baseline %u/%u\n", ts(), bmin, bmax); fflush(t);
+                    armed = mode_now(); /* (a new mode: this is the one LFC may write into from now on) */
+                    fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt); sync_log();
                 }
             } else if (!foreign && tpl > 0) {
                 /* frame time in lines: median of the last 3 intervals */
@@ -438,7 +463,7 @@ static int session(int app)
                         held_logged = 0;
                         fprintf(t, "%s LFC on: plane %d frame %.1f ms (%.1f fps)%s\n", ts(), game, F * tpl * 1000 / hz,
                                 hz / (F * tpl), g_fg_session ? ", frame generation session: low for 3 s" : "");
-                        fflush(t);
+                        sync_log();
                     } else if (!held_logged) {
                         held_logged = 1;
                         fprintf(t, "%s LFC held: plane %d frame %.1f ms, frame generation session (waits %.0f s)\n", ts(), game,
@@ -453,10 +478,10 @@ static int session(int app)
                 if (active && (stale || (F > 0 && F < 0.85 * bmax))) {
                     fprintf(t, "%s LFC off: %s\n", ts(), stale ? "no flips on the plane (stale)" : "frame time back inside the range");
                     if (!stale) fprintf(t, "%s   frame %.1f ms (%.1f fps)\n", ts(), F * tpl * 1000 / hz, hz / (F * tpl));
-                    fflush(t);
+                    sync_log();
                     low_since = 0;
-                    set_range(bmin, bmax);
-                    writes++;
+                    if (set_range_guarded(armed, cur, cur, bmin, bmax)) writes++;
+                    else { fprintf(t, "%s the display mode changed: range left to the system\n", ts()); sync_log(); }
                     active = 0;
                     cur = 0;
                 } else if (active && F > 0) {
@@ -466,12 +491,18 @@ static int session(int app)
                     if (p < bmin) p = bmin;
                     if (p > bmax) p = bmax;
                     if (!cur || (p > cur ? p - cur : cur - p) * 100 > 3 * cur) {
-                        set_range(p, p);
-                        writes++;
-                        cur = p;
+                        if (set_range_guarded(armed, cur ? cur : bmin, cur ? cur : bmax, p, p)) { writes++; cur = p; }
+                        else {   /* the mode changed or someone wrote the range: hands off (the ownership check takes it from here) */
+                            fprintf(t, "%s the display mode changed: LFC off, hands off\n", ts()); sync_log();
+                            active = 0; cur = 0; foreign = 1; fmn = rr(R_MIN) + 1; fmx = rr(R_MAX) + 1; stable_since = now;
+                        }
                     }
                 }
             }
+        }
+        if (now >= next_fast) {   /* a game closing changes the mode soon after: stop writing at once */
+            next_fast = now + (uint64_t)(hz / 10);
+            if (sceSystemServiceGetAppIdOfRunningBigApp() != app) { rc = S_CLOSED; break; }
         }
         if (now >= next_check) {
             next_check = now + (uint64_t)hz;
@@ -485,6 +516,11 @@ static int session(int app)
         if (now >= next_status) {
             next_status = now + (uint64_t)(5 * hz);
             if (ftell(t) > (1 << 20)) { fclose(t); t = fopen(LOGFILE, "w"); if (!t) { rc = S_TAKEOVER; break; } }
+            if (idle)   /* the slow poll times no flips: what it reads is the last refresh's line count */
+                fprintf(t, "%s status: VRR%s (slow poll) last refresh %u lines (%.1f Hz), range %u/%u | switches %d writes %d slow polls %d\n",
+                        ts(), foreign ? " (hands off)" : "", rr(R_LAST) >> 16, tpl ? hz / ((rr(R_LAST) >> 16) * tpl + 1e-9) : 0,
+                        rr(R_MIN) + 1, rr(R_MAX) + 1, switches, writes, idles);
+            else
             fprintf(t, "%s status: %s%s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d slow polls %d\n",
                     ts(), active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game, game >= 0 ? prev_hits[game] : 0, flast,
                     flast * tpl * 1000 / hz, cur, cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes, idles);
@@ -492,13 +528,18 @@ static int session(int app)
         }
         usleep(idle ? LFC_IDLE_US : 500);
     }
-    if (!foreign) set_range(bmin, bmax);
+    /* put the range back only if LFC's lock is still there, untouched, in the same mode (modeguard.h): a closing game
+       has often changed the mode already, and the old range written into the new mode can stall the display */
+    const lfc_mode_t end_mode = mode_now();
+    const uint32_t emn = rr(R_MIN) + 1, emx = rr(R_MAX) + 1;
+    if (lfc_restore_at_end(active, cur, armed, end_mode, emn, emx)) (void)set_range_guarded(armed, cur, cur, bmin, bmax);
+    else if (active) fprintf(t, "%s range left as the system set it (%u/%u, V_TOTAL %u, was %u)\n", ts(), emn, emx, end_mode.vt, armed.vt);
     lfc_active(0); /* after the range is back: mvfg measures once this is gone */
     if (t) {
         fprintf(t, "%s %s, registers %u/%u\n", ts(), rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
-                    : rc == S_FG ? (g_fg_legacy ? "frame generation loading (an older mvfg), LFC stands down" : "frame generation measuring the refresh, LFC stands down") : "game closed",
+                    : rc == S_FG ? (g_fg_legacy == 2 ? "FGNG starting with the game, LFC stands down" : g_fg_legacy ? "frame generation loading (an older mvfg), LFC stands down" : "frame generation measuring the refresh, LFC stands down") : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
-        fflush(t);
+        sync_log();
     }
     return rc;
 }
@@ -518,7 +559,19 @@ void lfc_run(int (*every_second)(void))
             rc = sr;
             break;
         }
+        static int last_app;
         const int app = on ? sceSystemServiceGetAppIdOfRunningBigApp() : 0;
+        if (app != last_app) {
+            last_app = app;
+            g_game_t0 = app > 0 && app != -1 ? time(NULL) : 0;
+            int other;
+            (void)fg_procs(&other);
+            if (g_game_t0 && g_unlockfps && unlockfps_risky(1)) {   /* (vrr-on refuses this at start; this is a late one) */
+                fprintf(t, "%s game %#x: %s\n", ts(), (unsigned)app, UNLOCKFPS_WARN);
+                sync_log();
+                note("VRR: " UNLOCKFPS_WARN ", or close the game now.");
+            }
+        }
         if (app > 0 && app != -1) {
             rc = session(app);
             if (rc == S_TAKEOVER || !t) break;
@@ -527,7 +580,7 @@ void lfc_run(int (*every_second)(void))
                 fprintf(t, "LFC turned off\n");
                 note("LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
             }
-            if (rc == S_FG && !fg_logged) { fprintf(t, g_fg_legacy ? "frame generation loading (an older mvfg): LFC stands down until it runs\n" : "frame generation measuring the refresh: LFC stands down until it is done\n"); fflush(t); }
+            if (rc == S_FG && !fg_logged) { fprintf(t, g_fg_legacy == 2 ? "FGNG starting with the game: LFC stands down for its first %d s\n" : g_fg_legacy ? "frame generation loading (an older mvfg): LFC stands down until it runs\n" : "frame generation measuring the refresh: LFC stands down until it is done\n", FGNG_START_HOLD_S); fflush(t); }
             fg_logged = rc == S_FG;
         }
         (void)utimes(LOGFILE, NULL); /* heartbeat: a running daemon is one whose log changed in the last 7 s */

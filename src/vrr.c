@@ -25,6 +25,7 @@
 #include "find/find.h"
 #include "profiles.h"
 #include "lfc/lfcd.h"
+#include "lfc/unlockfps.h"
 
 int probe_dump(pid_t pid); /* probe.c */
 
@@ -504,6 +505,12 @@ int main(void)
     g_pid = find_pid("SceSysAvControl");
     say("  SceSysAvControl pid %d\n", g_pid);
     if (g_pid < 0) { say("  not found, NOTHING written\n"); fail(); return 1; }
+    if (!CHECK && unlockfps_risky(find_pid("unlockfps") > 0)) {
+        say("  %s: NOTHING written\n", UNLOCKFPS_WARN);
+        notify("VRR: not turned on.\n" UNLOCKFPS_WARN ", then send vrr-on again. Nothing changed.");
+        if (g_out) fclose(g_out);
+        return 1;
+    }
 
     const vr_profile *pf = NULL;
     for (size_t i = 0; i < sizeof PROFILES / sizeof PROFILES[0]; i++)
