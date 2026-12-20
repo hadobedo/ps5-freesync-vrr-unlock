@@ -25,9 +25,11 @@
  *     While frame generation runs, LFC locks only once the low frame time has lasted 3 s (fghold.h, lfc_may_engage).
  *   - every LFC on / off / held and plane change is logged with the console's time of day.
  *   - game (big app) closes -> baseline restored, waits for the next game. Status every 5 s in /data/vrr-lfcd.txt.
+ *   - SIGTERM -> baseline restored, exit (SIGKILL cannot be caught).
  * Part of vrr-on.elf: after VRR is turned on the payload stays resident (lfc_start + lfc_run; the display watch runs in
  * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
  * /data/vrr-lfc-toggle (lfc_toggle_running): the resident one turns LFC off (VRR range restored) or back on. */
+#include <signal.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -230,7 +232,11 @@ int lfc_start(void)
     return 0;
 }
 
-enum { S_CLOSED, S_TOGGLE, S_TAKEOVER, S_INACTIVE, S_FG };
+enum { S_CLOSED, S_TOGGLE, S_TAKEOVER, S_INACTIVE, S_FG, S_TERM };
+
+/* set by SIGTERM: the loops end and give the display its range back, instead of dying with the refresh locked */
+static volatile sig_atomic_t g_term;
+static void on_term(int sig) { (void)sig; g_term = 1; }
 
 /* frame generation (ps5-mvfg): the handshake is in fghold.h. Before it, LFC read the launcher's log; that is kept for an
  * mvfg launcher that does not speak the handshake (fg_loading_legacy): from its game's start until the launcher's log
@@ -321,6 +327,7 @@ static void tick(void) { if (g_tick && !g_tick()) g_tick = NULL; }
 /* toggle asked (vrr-on.elf sent again) / another instance, checked about once a second */
 static int stop_reason(void)
 {
+    if (g_term) return S_TERM;
     if (!access(TOGGLEFILE, F_OK)) { (void)unlink(TOGGLEFILE); return S_TOGGLE; }
     if (read_pid() != getpid()) return S_TAKEOVER;
     return -1;
@@ -365,6 +372,7 @@ static int session(int app)
     int idle = 0, idles = 0, held_logged = 0;
     plane_pick_t pp = {-1, 0};
     for (;;) {
+        if (g_term) { rc = S_TERM; break; }
         const uint64_t now = sceKernelReadTsc();
         /* the slow poll (idle.h): only the line count of the last refresh and the range, until one of them says wake */
         if (idle && lfc_idle_wake(rr(R_LAST) >> 16, bmin, bmax, rr(R_MIN) + 1, rr(R_MAX) + 1)) {
@@ -537,6 +545,7 @@ static int session(int app)
     lfc_active(0); /* after the range is back: mvfg measures once this is gone */
     if (t) {
         fprintf(t, "%s %s, registers %u/%u\n", ts(), rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
+                    : rc == S_TERM ? "stopped by SIGTERM"
                     : rc == S_FG ? (g_fg_legacy == 2 ? "FGNG starting with the game, LFC stands down" : g_fg_legacy ? "frame generation loading (an older mvfg), LFC stands down" : "frame generation measuring the refresh, LFC stands down") : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
         sync_log();
@@ -548,6 +557,12 @@ void lfc_run(int (*every_second)(void))
 {
     int rc = S_TAKEOVER, fg_logged = 0, on = 1;
     g_tick = every_second;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_term;
+    sa.sa_flags = SA_RESTART; /* a kernel read or write in flight is not cut short */
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGTERM, &sa, NULL);
     for (;;) {
         const int sr = stop_reason();
         if (sr == S_TOGGLE) {
@@ -574,7 +589,7 @@ void lfc_run(int (*every_second)(void))
         }
         if (app > 0 && app != -1) {
             rc = session(app);
-            if (rc == S_TAKEOVER || !t) break;
+            if (rc == S_TAKEOVER || rc == S_TERM || !t) break;
             if (rc == S_TOGGLE) {
                 on = 0;
                 fprintf(t, "LFC turned off\n");

@@ -1,7 +1,14 @@
 # Host tests (no console needed) and a real build of vrr-on.elf and vrr-probe.elf with the PS5 payload SDK.
 # Pushing a version tag (v*) also attaches the two .elf files to that tag's GitHub release, creating it if needed.
 name: tests
-on: [push, pull_request]
+on:
+  push: # branches other than main are checked through their pull request
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+concurrency: # a newer push to a pull request cancels its older run
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read # the release job asks for write itself
 env:
@@ -11,8 +18,10 @@ jobs:
   host:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Unit tests (finders on a synthetic image, decoder vs objdump)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Unit tests (finders on a synthetic image, decoder vs objdump), with AddressSanitizer and UBSan
+        env:
+          CC: cc -g -fsanitize=address,undefined -fno-sanitize-recover=all
         run: sh tests/unit.sh
       - name: Install the PS5 payload SDK
         run: |
@@ -29,7 +38,7 @@ jobs:
           cat build.log
           if grep -q 'warning:' build.log; then echo "::error::compiler warnings (see above)"; exit 1; fi
           (cd out && sha256sum vrr-on.elf vrr-probe.elf > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: payloads
           path: |
@@ -43,7 +52,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: payloads
       - name: Attach the payloads to the release
