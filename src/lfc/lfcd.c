@@ -19,9 +19,9 @@
  *     first refresh seen after a start or a wake is not timed (its start was not seen).
  *   - flip = change of the primary surface address of the animating plane (on 4.51 the game is HUBP1, 3840x2160
  *     source, UI is HUBP0), kept until it stops flipping or another plane leads for 3 s (plane.h); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
- *   - frame time > 0.92 x baseline MAX -> LFC on (target.h): the even lock MIN = MAX = F/k (default), or with
- *     /data/ps5-vrr-unlock/lfc-window only MAX lowered with F mid-window; rewritten when MAX moves > 3%. Where nothing
- *     fits and the frame time is still inside the range, LFC stays off (VRR shows it as it is).
+ *   - frame time > 0.92 x baseline MAX -> LFC on (target.h): only MAX lowered with F mid-window (default), or with
+ *     /data/ps5-vrr-unlock/lfc-even the even lock MIN = MAX = F/k; rewritten when MAX moves > 3%. Where nothing fits
+ *     and the frame time is still inside the range, LFC stays off (VRR shows it as it is).
  *   - frame time < 0.85 x MAX (multiplier would be 1), no flip for 4 x MAX, or nothing needed (target.h) -> baseline
  *     written back (VRR as the driver set it).
  *   - every write only into the display mode LFC armed for, over the range it left there (modeguard.h).
@@ -77,7 +77,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define AMASK 0x000FFFFFFFFFF000UL
 #define TOGGLEFILE "/data/vrr-lfc-toggle"
 #define LFC_NATIVE "/data/ps5-vrr-unlock/lfc-native"
-#define LFC_WINDOW "/data/ps5-vrr-unlock/lfc-window" /* the window instead of the even lock (target.h) */
+#define LFC_EVEN "/data/ps5-vrr-unlock/lfc-even" /* the even lock instead of the window (target.h) */
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 #define PREVLOG "/data/vrr-lfcd-prev.txt" /* the boot before's log (a crash's last lines) */
@@ -344,7 +344,7 @@ static int session(int app)
     }
     if (state) return state;
     lfc_active(1);
-    const int window = !access(LFC_WINDOW, F_OK); /* target.h: the window instead of the even lock */
+    const int window = access(LFC_EVEN, F_OK) != 0; /* target.h: the window, or the even lock with LFC_EVEN */
 
     double tpl = 0;                         /* TSC ticks per line */
     uint64_t fl[6] = {0};                   /* last flip TSCs */

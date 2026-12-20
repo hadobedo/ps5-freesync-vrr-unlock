@@ -1,16 +1,16 @@
 /* target.h - the range LFC (lfcd.c) writes while it is on. Pure logic: the host test (tests/hosttarget.c) runs it on
  * made-up frame times. Frame times and the range are in lines; bmin / bmax are the range's shortest / longest refresh.
  *
- * Two ways, picked per game session (lfcd.c: LFC_WINDOW):
- *  - the even lock (default): MIN = MAX = F / k, with k the fewest refreshes per frame that bring one refresh to
- *    LFC_LOCK_TOP x bmax or shorter. Every refresh has the same length, away from the range's longest one, as AMD's own
- *    LFC does (no brightness change between refreshes on panels whose brightness follows the refresh time). A frame
- *    that comes a little late waits for the next refresh boundary.
- *  - the window (/data/ps5-vrr-unlock/lfc-window): MIN stays bmin and only MAX is lowered. The display repeats the
- *    last frame every MAX lines and can show the new one anywhere from (k - 1) x MAX + bmin to k x MAX, so
+ * Two ways, picked per game session (lfcd.c: LFC_EVEN):
+ *  - the even lock (/data/ps5-vrr-unlock/lfc-even): MIN = MAX = F / k, with k the fewest refreshes per frame that
+ *    bring one refresh to LFC_LOCK_TOP x bmax or shorter. Every refresh has the same length, away from the range's
+ *    longest one, as AMD's own LFC does (no brightness change between refreshes on panels whose brightness follows the
+ *    refresh time). A frame that comes a little late waits for the next refresh boundary.
+ *  - the window (default): MIN stays bmin and only MAX is lowered. The display repeats the last frame every MAX lines
+ *    and can show the new one anywhere from (k - 1) x MAX + bmin to k x MAX, so
  *    MAX = (2F - bmin) / (2k - 1) puts F mid-window, with the fewest k (>= 2) for which MAX <= bmax. Frames that vary
  *    are shown on time, but one frame's refreshes differ in length (e.g. about 1230 and 2160 lines at 30 fps on a
- *    48-165 Hz range), which some panels show as flicker.
+ *    48-165 Hz range), which some panels show as flicker: the even lock is for those.
  * Either way, when nothing fits (a narrow range, as 48-75 Hz or 60-120 Hz, with F / 2 below bmin):
  *  - F still inside the range (F <= bmax, LFC's 0.92 margin): no LFC, VRR shows it as it is (0 returned). A lock at
  *    bmin there would turn a frame time VRR follows exactly into one rounded to the shortest refresh;
