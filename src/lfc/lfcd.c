@@ -26,7 +26,7 @@
  *     written back (VRR as the driver set it).
  *   - every write only into the display mode LFC armed for, over the range it left there (modeguard.h).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
- *     are stable for 2 s, takes them as the new baseline.
+ *     are stable for 2 s, takes them as the new baseline; back at the baseline -> watching again.
  *   - FGNG (ps5-fgng): stands down (baseline restored) while it measures the display (looked for every 100 ms) and,
  *     its loader running, for the start of each game; during frame generation LFC locks only once the low frame time
  *     has lasted 3 s (fghold.h).
@@ -422,7 +422,9 @@ static int session(int app)
             /* the range as LFC left it: its own (cur_lo / cur), else the baseline (cur = 0: nothing written yet) */
             const uint32_t want_mn = active && cur ? cur_lo : bmin, want_mx = active && cur ? cur : bmax;
             const uint32_t mn = check ? rr(R_MIN) + 1 : want_mn, mx = check ? rr(R_MAX) + 1 : want_mx;
-            const int ours = mn == want_mn && mx == want_mx;
+            /* (hands off and back at the baseline: ours only in the mode LFC armed for; in another mode it is taken
+               as that mode's new baseline below) */
+            const int ours = mn == want_mn && mx == want_mx && (!foreign || lfc_same_mode(armed, mode_now()));
             if (!ours) {
                 if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); sync_log(); }
                 if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; cur = cur_lo = 0; }
@@ -431,7 +433,11 @@ static int session(int app)
                     armed = mode_now(); /* (a new mode: this is the one LFC may write into from now on) */
                     fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt); sync_log();
                 }
-            } else if (!foreign && tpl > 0) {
+            } else if (foreign) {
+                /* back to the baseline in the armed mode (VRR turned off and on again, e.g. on a loading screen) */
+                foreign = 0; nfl = 0; favg = 0;
+                fprintf(t, "%s registers back to %u/%u, LFC watching again\n", ts(), mn, mx); sync_log();
+            } else if (tpl > 0) {
                 /* frame time in lines, from the last 5 flip intervals (smoothed below) */
                 double F = 0;
                 const int stale = game < 0 || (nfl && (double)(now - fl[5]) > 4.0 * bmax * tpl);
