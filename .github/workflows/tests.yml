@@ -60,6 +60,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
-          gh release upload "$GITHUB_REF_NAME" vrr-on.elf vrr-probe.elf SHA256SUMS --clobber
+          # releases are immutable once published: a new one goes up with its files; a draft made by hand
+          # gets these files and is published; a published one is left as it is
+          t="$GITHUB_REF_NAME"
+          if ! gh release view "$t" > /dev/null 2>&1; then
+            gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --verify-tag --generate-notes
+          elif [ "$(gh release view "$t" --json isDraft -q .isDraft)" = true ]; then
+            gh release upload "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --clobber
+            gh release edit "$t" --draft=false
+          else
+            echo "$t is already published: its files stay as they are"
+          fi
