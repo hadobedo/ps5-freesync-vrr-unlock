@@ -25,11 +25,13 @@ static inline int lfc_may_write(lfc_mode_t armed, lfc_mode_t now, uint32_t mn, u
     return lfc_same_mode(armed, now) && mn == want_mn && mx == want_mx;
 }
 
-/* at the end of a game's session: 1 = put the baseline back. Only when LFC's lock is on (active, cur), it still reads
- * as LFC wrote it, and the mode is the same; anything else is the system's (or nothing to undo) and is left alone */
-static inline int lfc_restore_at_end(int active, uint32_t cur, lfc_mode_t armed, lfc_mode_t now, uint32_t mn, uint32_t mx)
+/* at the end of a game's session: 1 = put the baseline back. Only when LFC's range is on (active, MIN bmin, MAX cur),
+ * it still reads as LFC wrote it, and the mode is the same; anything else is the system's (or nothing to undo) and is
+ * left alone */
+static inline int lfc_restore_at_end(int active, uint32_t bmin, uint32_t cur, lfc_mode_t armed, lfc_mode_t now,
+                                     uint32_t mn, uint32_t mx)
 {
-    return active && cur && lfc_may_write(armed, now, mn, mx, cur, cur);
+    return active && cur && lfc_may_write(armed, now, mn, mx, bmin, cur);
 }
 
 /* FGNG (Swordpdf/ps5-fgng) has no handshake: it puts its core in while the game starts, measures the display and may

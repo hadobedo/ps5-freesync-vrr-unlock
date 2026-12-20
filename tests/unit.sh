@@ -6,6 +6,7 @@
 #    that every instruction start matches objdump's. Without arguments it checks the test's own build of the finders
 #    and /bin/sh; data embedded in .text (hand-written assembly, crypto tables) makes other files differ for that reason.
 #  - when LFC polls slowly (src/lfc/idle.h, tests/hostidle.c);
+#  - the range LFC writes while it is on (src/lfc/target.h, tests/hosttarget.c);
 #  - which plane LFC times flips on (src/lfc/plane.h, tests/hostplane.c).
 #  - when LFC may write the display's range (src/lfc/modeguard.h, tests/hostguard.c).
 #  - unlockfps's fixed 60 Hz setup, which vrr-on refuses (src/lfc/unlockfps.h, tests/hostunlockfps.c).
@@ -51,6 +52,8 @@ ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostidle" tests/hostidle.c
 "$OUT/hostidle" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostguard" tests/hostguard.c
 "$OUT/hostguard" || fail=1
+${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hosttarget" tests/hosttarget.c
+"$OUT/hosttarget" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostplane" tests/hostplane.c
 "$OUT/hostplane" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostunlockfps" tests/hostunlockfps.c

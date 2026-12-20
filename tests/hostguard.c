@@ -17,10 +17,10 @@ int main(void)
     /* someone else's range: never */
     CHECK(!lfc_may_write(m120, m120, 1125, 2700, 1125, 2800));
     /* the end of a game: only LFC's own lock, untouched, in the same mode, is undone */
-    CHECK(lfc_restore_at_end(1, 2600, m120, m120, 2600, 2600));
-    CHECK(!lfc_restore_at_end(0, 0, m120, m120, 1125, 2800));     /* LFC off: nothing to undo */
-    CHECK(!lfc_restore_at_end(1, 2600, m120, m60, 2600, 2600));   /* the mode changed under it */
-    CHECK(!lfc_restore_at_end(1, 2600, m120, m120, 2250, 2250));  /* the system wrote its own */
+    CHECK(lfc_restore_at_end(1, 1125, 2600, m120, m120, 1125, 2600));
+    CHECK(!lfc_restore_at_end(0, 1125, 0, m120, m120, 1125, 2800));     /* LFC off: nothing to undo */
+    CHECK(!lfc_restore_at_end(1, 1125, 2600, m120, m60, 1125, 2600));   /* the mode changed under it */
+    CHECK(!lfc_restore_at_end(1, 1125, 2600, m120, m120, 2250, 2250));  /* the system wrote its own */
     /* FGNG: hold while its game starts */
     CHECK(fgng_hold(1, 0) && fgng_hold(1, 44.9) && !fgng_hold(1, 45) && !fgng_hold(0, 3) && !fgng_hold(1, -1));
     printf("modeguard: %s\n", fails ? "FAILED" : "passed");
