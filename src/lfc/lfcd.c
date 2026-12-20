@@ -14,7 +14,8 @@
  *
  * Loop (~1.5 kHz; 50 Hz while the frame time is well inside the range, see idle.h). Each register read is a kernel
  * copy (several system calls), so a pass reads only the frame counter and the game plane's surface; the other planes
- * every LFC_OTHER_PLANES passes, the range every LFC_RANGE_EVERY passes and again just before any write:
+ * every LFC_OTHER_PLANES passes, the range every LFC_RANGE_EVERY passes and again just before any write. Hands off
+ * (below) a pass reads the range alone, at the same rate (13.60 rewrites it every frame for as long as a game runs):
  *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97); the
  *     first refresh seen after a start or a wake is not timed (its start was not seen).
  *   - flip = change of the primary surface address of the animating plane (on 4.51 the game is HUBP1, 3840x2160
@@ -38,6 +39,7 @@
  * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
  * /data/vrr-lfc-toggle (lfc_toggle_running): the resident one turns LFC off (VRR range restored) or back on. */
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -253,6 +255,9 @@ static void on_term(int sig) { (void)sig; g_term = 1; }
 /* other payloads, from one reading of the process list (about once a second): FGNG's loader (ps5-fg-ng) and GTA VI
  * Unlock FPS (unlockfps.h) */
 static int g_fgng, g_unlockfps;
+/* the end of the two names a record of the process list is read for */
+#define KI_END(f) (offsetof(struct kinfo_proc, f) + sizeof ((struct kinfo_proc *)0)->f)
+#define KI_NAMES_END (KI_END(ki_comm) > KI_END(ki_tdname) ? KI_END(ki_comm) : KI_END(ki_tdname))
 static time_t g_game_t0; /* when lfc_run first saw this game (FGNG's start hold) */
 static void scan_procs(void)
 {
@@ -266,6 +271,7 @@ static void scan_procs(void)
     for (unsigned char *q = buf; q + sizeof(int) <= buf + len;) {
         const struct kinfo_proc *ki = (const struct kinfo_proc *)q;
         if (ki->ki_structsize <= 0 || (size_t)ki->ki_structsize > (size_t)(buf + len - q)) break;
+        if ((size_t)ki->ki_structsize < KI_NAMES_END) break; /* not the record layout the SDK knows (as vrr.c) */
         if (strstr(ki->ki_comm, "ps5-fg-ng") || strstr(ki->ki_tdname, "ps5-fg-ng")) fgng = 1;
         else if (strstr(ki->ki_comm, "unlockfps") || strstr(ki->ki_tdname, "unlockfps")) unlockfps = 1;
         q += ki->ki_structsize;
@@ -380,8 +386,9 @@ static int session(int app)
         }
         if (!idle) {
             pass++;
-            /* refresh: calibrate ticks per line from the hardware's own line count of the last refresh */
-            const uint32_t fr = rr(R_FRAME);
+            /* refresh: calibrate ticks per line from the hardware's own line count of the last refresh. Hands off,
+               nothing but the range is read: the frame counter and the surfaces start again when it ends */
+            const uint32_t fr = foreign ? last_frame : rr(R_FRAME);
             if (fr != last_frame) {
                 const uint32_t lines = rr(R_LAST) >> 16;
                 if (timed && fr == last_frame + 1 && lines >= bmin && lines <= bmax + 2) {
@@ -396,7 +403,7 @@ static int session(int app)
                counted for that pick, so they are read less often */
             const int others = game < 0 || pass % LFC_OTHER_PLANES == 0;
             for (int n = 0; n < NHUBP; n++) {
-                if (n != game && !others) continue;
+                if (foreign || (n != game && !others)) continue;
                 const uint32_t a = rr(R_SURF(n));
                 if (a == surf[n]) continue;
                 surf[n] = a;
@@ -407,7 +414,7 @@ static int session(int app)
                     if (nfl < 6) nfl++;
                 }
             }
-            if (now >= next_pick) {
+            if (!foreign && now >= next_pick) {
                 next_pick = now + (uint64_t)hz;
                 const int best = plane_pick(&pp, game, hits, NHUBP);
                 if (best != game) {
@@ -442,6 +449,13 @@ static int session(int app)
                     const int back = mn == bmin && mx == bmax && lfc_same_mode(armed, mode_now());
                     bmin = mn; bmax = mx; foreign = 0; nfl = 0; favg = 0; low_since = 0; held_logged = 0; calm_since = 0;
                     armed = mode_now(); /* (a new mode: this is the one LFC may write into from now on) */
+                    /* not read while hands off: the surfaces and the frame counter from now, as after the slow poll
+                       (the plane kept until the next pick); ticks per line anew unless the range and the mode are the
+                       ones before (another range or mode: the refresh's clock may be another) */
+                    for (int n = 0; n < NHUBP; n++) { surf[n] = rr(R_SURF(n)); hits[n] = 0; }
+                    last_frame = rr(R_FRAME); last_frame_tsc = now; timed = 0;
+                    if (!back) tpl = 0;
+                    next_pick = now + (uint64_t)hz;
                     if (back) fprintf(t, "%s registers back to %u/%u for 2 s, LFC watching again\n", ts(), bmin, bmax);
                     else fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt);
                     sync_log();
@@ -552,7 +566,8 @@ static int session(int app)
                         rr(R_MIN) + 1, rr(R_MAX) + 1, switches, writes, idles);
             else
             fprintf(t, "%s status: %s%s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d slow polls %d\n",
-                    ts(), active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game, game >= 0 ? prev_hits[game] : 0, flast,
+                    ts(), active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game,
+                    game >= 0 && !foreign ? prev_hits[game] : 0, flast,
                     flast * tpl * 1000 / hz, cur, cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes, idles);
             if (foreign && fs_mx_hi)   /* who else writes the range, and how: once a frame (13.60's own) or once */
                 fprintf(t, "%s   hands off: range changed %u times in 5 s, MIN %u-%u MAX %u-%u\n", ts(), fchg, fs_mn_lo,
