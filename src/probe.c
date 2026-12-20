@@ -1,11 +1,14 @@
 /* The memory part of vrr-probe.elf (READ-ONLY): a report of SceSysAvControl's VRR-related data and a copy of its
  * memory, for adding a firmware the finders don't understand. Written through say() into the probe's report; the
- * memory copy goes to DUMPDIR (<start address>-p<protection>.bin per region, plus map.txt). The report has:
+ * memory copy goes to DUMPDIR (<start address>-p<protection>.bin per region, plus map.txt; an earlier run's .bin files
+ * are removed first). The report has:
  *  - SceSysAvControl's memory map;
- *  - every place its code loads the /VIDEOOUT/vrr key id (0x0A720000), with the bytes around it;
+ *  - every place its code loads the /VIDEOOUT/vrr or vrr_monitor_type key id (0x0A720000, 0x0A730000), with the
+ *    bytes around it;
  *  - its video settings table: every entry with its name, and the words right after the table;
  *  - every EDID found in its memory (with the bytes around it);
  *  - the strings in its memory that name VRR, FreeSync or adaptive sync. */
+#include <dirent.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,14 +21,17 @@
 #include <ps5/kernel.h>
 
 #define KEY_VRR 0x0A720000u
+#define KEY_MONITOR_TYPE 0x0A730000u /* the setting vrr-on changes on 5.02 and later */
 #define DUMPDIR "/data/vrr-probe"
 #define CHUNK 0x10000
+#define OVERLAP 0x40 /* the scan reads this much past each chunk, so a match across two chunks is not missed */
 #define MAX_CODE_HITS 32
 #define MAX_STR_HITS 80
 #define MAX_TABLES 8
 #define MAX_EDID 8
 #define DUMP_REGION_MAX (32UL << 20) /* a region bigger than this is not copied (heaps of other data) */
 #define DUMP_TOTAL_MAX (192UL << 20)
+#define SCAN_REGION_MAX (128UL << 20) /* a region bigger than this is not scanned either */
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -59,6 +65,24 @@ struct region {
     uint64_t s, e;
     int prot, type;
 };
+
+/* an earlier run's copies would stay beside the new ones (other addresses): up to DUMP_TOTAL_MAX per run */
+static void clear_copies(void)
+{
+    DIR *d = opendir(DUMPDIR);
+    if (!d)
+        return;
+    const struct dirent *e;
+    while ((e = readdir(d))) {
+        const size_t n = strlen(e->d_name);
+        if (n > 4 && !strcmp(e->d_name + n - 4, ".bin")) {
+            char path[sizeof DUMPDIR + sizeof e->d_name];
+            snprintf(path, sizeof path, DUMPDIR "/%s", e->d_name);
+            unlink(path);
+        }
+    }
+    closedir(d);
+}
 
 int probe_dump(pid_t pid)
 {
@@ -95,64 +119,63 @@ int probe_dump(pid_t pid)
         say("  %#011lx-%#011lx prot %d type %d (%lu KiB)\n", (unsigned long)rg[i].s, (unsigned long)rg[i].e, rg[i].prot,
             rg[i].type, (unsigned long)((rg[i].e - rg[i].s) >> 10));
 
-    /* the memory copy */
+    /* one pass over the memory: each region is read once, for its copy and for the scan (key loads in code, the
+     * settings table, EDIDs, strings) */
     mkdir(DUMPDIR, 0777);
+    clear_copies();
     FILE *map = fopen(DUMPDIR "/map.txt", "w");
     if (map)
         fprintf(map, "firmware %#010x SceSysAvControl pid %d\n", fw, pid);
-    static uint8_t buf[CHUNK + 16];
+    static uint8_t buf[CHUNK + OVERLAP];
     uint64_t total = 0;
     int ndumped = 0;
-    for (int r = 0; r < nr; r++) {
-        const uint64_t sz = rg[r].e - rg[r].s;
-        if (!(rg[r].prot & 5) || sz > DUMP_REGION_MAX || total + sz > DUMP_TOTAL_MAX) {
-            if (map)
-                fprintf(map, "%#lx-%#lx prot %d type %d: not copied\n", (unsigned long)rg[r].s, (unsigned long)rg[r].e,
-                        rg[r].prot, rg[r].type);
-            continue;
-        }
-        char path[128];
-        snprintf(path, sizeof path, DUMPDIR "/%09lx-p%d.bin", (unsigned long)rg[r].s, rg[r].prot);
-        FILE *f = fopen(path, "wb");
-        if (!f)
-            continue;
-        uint64_t bad = 0;
-        for (uint64_t a = rg[r].s; a < rg[r].e; a += CHUNK) {
-            const size_t n = (rg[r].e - a) < CHUNK ? (size_t)(rg[r].e - a) : CHUNK;
-            if (kernel_proc_copyout(pid, a, buf, n)) {
-                memset(buf, 0, n);
-                bad += n;
-            }
-            fwrite(buf, 1, n, f);
-        }
-        fclose(f);
-        total += sz;
-        ndumped++;
-        if (map)
-            fprintf(map, "%#lx-%#lx prot %d type %d: %s%s\n", (unsigned long)rg[r].s, (unsigned long)rg[r].e, rg[r].prot,
-                    rg[r].type, path + sizeof DUMPDIR, bad ? " (some parts unreadable, zero-filled)" : "");
-    }
-    if (map)
-        fclose(map);
-    say("\n== memory copy: %d region(s), %lu KiB in " DUMPDIR "/ (map.txt lists them)\n", ndumped,
-        (unsigned long)(total >> 10));
-
-    /* one pass: key loads in code, the settings table, EDIDs, strings */
     uint64_t code_hits[MAX_CODE_HITS], tables[MAX_TABLES], edids[MAX_EDID];
+    uint32_t code_keys[MAX_CODE_HITS];
     int ncode = 0, ntab = 0, nedid = 0, nstr = 0;
     static const uint8_t EDID_HDR[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
     for (int r = 0; r < nr; r++) {
-        if (!(rg[r].prot & 5) || rg[r].e - rg[r].s > 0x8000000)
+        const uint64_t sz = rg[r].e - rg[r].s;
+        const int copy = (rg[r].prot & 5) && sz <= DUMP_REGION_MAX && total + sz <= DUMP_TOTAL_MAX;
+        const int scan = (rg[r].prot & 5) && sz <= SCAN_REGION_MAX;
+        if (!copy && map)
+            fprintf(map, "%#lx-%#lx prot %d type %d: not copied\n", (unsigned long)rg[r].s, (unsigned long)rg[r].e,
+                    rg[r].prot, rg[r].type);
+        char path[128];
+        FILE *f = NULL;
+        if (copy) {
+            snprintf(path, sizeof path, DUMPDIR "/%09lx-p%d.bin", (unsigned long)rg[r].s, rg[r].prot);
+            f = fopen(path, "wb");
+        }
+        if (!f && !scan)
             continue;
+        uint64_t bad = 0;
+        uint64_t str_end = 0; /* the end of the last string reported (it can run into the next chunk) */
         for (uint64_t a = rg[r].s; a < rg[r].e; a += CHUNK) {
-            const size_t n = (rg[r].e - a) < CHUNK ? (size_t)(rg[r].e - a) : CHUNK;
-            if (kernel_proc_copyout(pid, a, buf, n))
-                break;
-            for (size_t i = 0; i + 16 <= n; i++) {
-                if ((rg[r].prot & 4) && buf[i] == 0x00 && buf[i + 1] == 0x00 && buf[i + 2] == 0x72 &&
-                    buf[i + 3] == 0x0a && ncode < MAX_CODE_HITS && i >= 1)
+            /* matches start in [a, a + CHUNK); the OVERLAP bytes after it are read so they can end past it */
+            const size_t step = (rg[r].e - a) < CHUNK ? (size_t)(rg[r].e - a) : CHUNK;
+            size_t n = (rg[r].e - a) < CHUNK + OVERLAP ? (size_t)(rg[r].e - a) : CHUNK + OVERLAP;
+            int ok = !kernel_proc_copyout(pid, a, buf, n);
+            if (!ok && n != step) {
+                n = step;
+                ok = !kernel_proc_copyout(pid, a, buf, n);
+            }
+            if (!ok) { /* unreadable: zeros in the copy, nothing to scan, and on to the next chunk */
+                memset(buf, 0, step);
+                bad += step;
+            }
+            if (f)
+                fwrite(buf, 1, step, f);
+            if (!ok || !scan)
+                continue;
+            for (size_t i = 0; i < step && i + 16 <= n; i++) {
+                if ((rg[r].prot & 4) && buf[i] == 0x00 && buf[i + 1] == 0x00 && (buf[i + 2] == 0x72 || buf[i + 2] == 0x73) &&
+                    buf[i + 3] == 0x0a && ncode < MAX_CODE_HITS && a + i > rg[r].s) {
+                    code_keys[ncode] = buf[i + 2] == 0x72 ? KEY_VRR : KEY_MONITOR_TYPE;
                     code_hits[ncode++] = a + i - 1;
+                }
                 if (rg[r].prot & 4)
+                    continue;
+                if (a + i < str_end)
                     continue;
                 if ((i & 3) == 0 && i + 0x24 <= n && ntab < MAX_TABLES) {
                     uint32_t k0, k1, k2;
@@ -178,18 +201,31 @@ int probe_dump(pid_t pid)
                             say("\n== strings with \"vrr\", \"freesync\" or \"adaptive\"\n");
                         say("  %#011lx  \"%s\"\n", (unsigned long)(a + b0), s);
                         nstr++;
-                        i = b0 + k;
+                        str_end = a + b0 + k;
                     }
                 }
             }
         }
+        if (f) {
+            fclose(f);
+            total += sz;
+            ndumped++;
+            if (map)
+                fprintf(map, "%#lx-%#lx prot %d type %d: %s%s\n", (unsigned long)rg[r].s, (unsigned long)rg[r].e,
+                        rg[r].prot, rg[r].type, path + sizeof DUMPDIR, bad ? " (some parts unreadable, zero-filled)" : "");
+        }
     }
+    if (map)
+        fclose(map);
+    say("\n== memory copy: %d region(s), %lu KiB in " DUMPDIR "/ (map.txt lists them)\n", ndumped,
+        (unsigned long)(total >> 10));
 
-    say("\n== code loading the key %#x: %d place(s) (the line marked > holds the instruction)\n", KEY_VRR, ncode);
+    say("\n== code loading the key %#x (vrr) or %#x (vrr_monitor_type): %d place(s) (the line marked > holds the "
+        "instruction)\n", KEY_VRR, KEY_MONITOR_TYPE, ncode);
     for (int h = 0; h < ncode; h++) {
         uint8_t op = 0;
         kernel_proc_copyout(pid, code_hits[h], &op, 1);
-        say("  #%d at %#lx (the byte before the key: %02x)\n", h, (unsigned long)code_hits[h], op);
+        say("  #%d at %#lx: key %#x (the byte before the key: %02x)\n", h, (unsigned long)code_hits[h], code_keys[h], op);
         hexdump(pid, (code_hits[h] & ~0xfUL) - 0x60, 0x60);
         say("  > ");
         hexdump(pid, code_hits[h] & ~0xfUL, 0x10);
