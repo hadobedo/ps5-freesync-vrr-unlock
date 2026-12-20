@@ -18,8 +18,9 @@ or files changes, and a reboot undoes it.
 You'll get "VRR on (FreeSync 48-165 Hz)" or similar. Lasts until reboot; add it to your autoloader.
 
 - **LFC built in**: below your display's VRR range, frames are repeated so VRR keeps working (no stutter or blanking).
-  Send `vrr-on.elf` again to toggle it. Newer firmware (e.g. 13.60) has Sony's own LFC too; to use Sony's instead,
-  create `/data/ps5-vrr-unlock/lfc-native`.
+  Send `vrr-on.elf` again to toggle it. Where the console adjusts the range itself (13.60 does in some games, e.g.
+  GTA 6), LFC steps aside on its own. To never use this LFC where the firmware has its own, create
+  `/data/ps5-vrr-unlock/lfc-native`.
 - **Display popup**: switching monitor, input or cable shows the new VRR range. Off: create `/data/ps5-vrr-unlock/nowatch`.
 - **LFC style**: by default frames are shown as soon as they come (smoothest, lowest delay). If your monitor flickers
   in dark scenes at low fps, create `/data/ps5-vrr-unlock/lfc-even`: every repeated refresh then has the same length.

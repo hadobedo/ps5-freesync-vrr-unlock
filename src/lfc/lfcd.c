@@ -355,6 +355,9 @@ static int session(int app)
     uint64_t next_pick = sceKernelReadTsc() + (uint64_t)hz, next_check = next_pick, next_fast = next_pick;
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
+    /* hands off, per status line: how often the range changed, and the MIN / MAX seen */
+    unsigned fchg = 0;
+    uint32_t fs_mn_lo = ~0u, fs_mn_hi = 0, fs_mx_lo = ~0u, fs_mx_hi = 0;
     double flast = 0, favg = 0;
     uint64_t fl_used = 0, calm_since = 0, low_since = 0;
     int idle = 0, idles = 0, held_logged = 0, timed = 0; /* timed: last_frame_tsc is a refresh's start */
@@ -427,10 +430,17 @@ static int session(int app)
             const int ours = !foreign && mn == want_mn && mx == want_mx;
             if (!ours) {
                 if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); sync_log(); }
-                if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; cur = cur_lo = 0; }
+                if (mn < fs_mn_lo) fs_mn_lo = mn;
+                if (mn > fs_mn_hi) fs_mn_hi = mn;
+                if (mx < fs_mx_lo) fs_mx_lo = mx;
+                if (mx > fs_mx_hi) fs_mx_hi = mx;
+                if (!foreign || mn != fmn || mx != fmx) {
+                    fchg++;
+                    foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; cur = cur_lo = 0;
+                }
                 else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx && !is_left(mn, mx)) {
                     const int back = mn == bmin && mx == bmax && lfc_same_mode(armed, mode_now());
-                    bmin = mn; bmax = mx; foreign = 0; nfl = 0; favg = 0;
+                    bmin = mn; bmax = mx; foreign = 0; nfl = 0; favg = 0; low_since = 0; held_logged = 0; calm_since = 0;
                     armed = mode_now(); /* (a new mode: this is the one LFC may write into from now on) */
                     if (back) fprintf(t, "%s registers back to %u/%u for 2 s, LFC watching again\n", ts(), bmin, bmax);
                     else fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt);
@@ -544,6 +554,10 @@ static int session(int app)
             fprintf(t, "%s status: %s%s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d slow polls %d\n",
                     ts(), active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game, game >= 0 ? prev_hits[game] : 0, flast,
                     flast * tpl * 1000 / hz, cur, cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes, idles);
+            if (foreign && fs_mx_hi)   /* who else writes the range, and how: once a frame (13.60's own) or once */
+                fprintf(t, "%s   hands off: range changed %u times in 5 s, MIN %u-%u MAX %u-%u\n", ts(), fchg, fs_mn_lo,
+                        fs_mn_hi, fs_mx_lo, fs_mx_hi);
+            fchg = 0; fs_mn_lo = fs_mx_lo = ~0u; fs_mn_hi = fs_mx_hi = 0;
             fflush(t);
         }
         usleep(idle ? LFC_IDLE_US : 500);
