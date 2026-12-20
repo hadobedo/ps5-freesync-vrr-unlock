@@ -19,15 +19,20 @@
  *     first refresh seen after a start or a wake is not timed (its start was not seen).
  *   - flip = change of the primary surface address of the animating plane (on 4.51 the game is HUBP1, 3840x2160
  *     source, UI is HUBP0), kept until it stops flipping or another plane leads for 3 s (plane.h); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
- *   - frame time > 0.92 x baseline MAX -> LFC on: only MAX is lowered (target.h), MIN stays the baseline; MAX is
- *     rewritten when it moves > 3%. Where no MAX fits, MIN = MAX = baseline MIN (locked) as before.
- *   - frame time < 0.85 x MAX (multiplier would be 1), or no flip for 4 x MAX -> baseline written back (VRR as the driver set it).
+ *   - frame time > 0.92 x baseline MAX -> LFC on (target.h): only MAX lowered with F mid-window (default), or with
+ *     /data/ps5-vrr-unlock/lfc-even the even lock MIN = MAX = F/k; rewritten when MAX moves > 3%. Where nothing fits
+ *     and the frame time is still inside the range, LFC stays off (VRR shows it as it is).
+ *   - frame time < 0.85 x MAX (multiplier would be 1), no flip for 4 x MAX, or nothing needed (target.h) -> baseline
+ *     written back (VRR as the driver set it).
+ *   - every write only into the display mode LFC armed for, over the range it left there (modeguard.h).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
- *     are stable for 2 s, takes them as the new baseline.
- *   - frame generation (ps5-mvfg) measuring the refresh -> stands down (baseline restored), see fghold.h / fg_hold.
- *     While frame generation runs, LFC locks only once the low frame time has lasted 3 s (fghold.h, lfc_may_engage).
+ *     are stable for 2 s, takes them as the new baseline (the old one back too: VRR off and on again).
+ *   - FGNG (ps5-fgng): stands down (baseline restored) while it measures the display (looked for every 100 ms) and,
+ *     its loader running, for the start of each game; during frame generation LFC locks only once the low frame time
+ *     has lasted 3 s (fghold.h).
  *   - every LFC on / off / held and plane change is logged with the console's time of day.
- *   - game (big app) closes -> baseline restored, waits for the next game. Status every 5 s in /data/vrr-lfcd.txt.
+ *   - game (big app) closes (seen within 0.1 s) -> baseline restored, waits for the next game. Status every 5 s in
+ *     /data/vrr-lfcd.txt, the boot before's in /data/vrr-lfcd-prev.txt.
  *   - SIGTERM -> baseline restored, exit (SIGKILL cannot be caught).
  * Part of vrr-on.elf: after VRR is turned on the payload stays resident (lfc_start + lfc_run; the display watch runs in
  * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
@@ -72,6 +77,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define AMASK 0x000FFFFFFFFFF000UL
 #define TOGGLEFILE "/data/vrr-lfc-toggle"
 #define LFC_NATIVE "/data/ps5-vrr-unlock/lfc-native"
+#define LFC_EVEN "/data/ps5-vrr-unlock/lfc-even" /* the even lock instead of the window (target.h) */
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 #define PREVLOG "/data/vrr-lfcd-prev.txt" /* the boot before's log (a crash's last lines) */
@@ -92,8 +98,8 @@ static lfc_mode_t mode_now(void) { lfc_mode_t m = {rr(R_HT) + 1, rr(R_VT) + 1, r
  * it expects there (modeguard.h): 0 = not written */
 static int set_range_guarded(lfc_mode_t armed, uint32_t want_mn, uint32_t want_mx, uint32_t mn, uint32_t mx)
 {
-    if (!lfc_may_write(armed, mode_now(), rr(R_MIN) + 1, rr(R_MAX) + 1, want_mn, want_mx)) return 0;
-    const uint32_t cur_max = rr(R_MAX) + 1;
+    const uint32_t cur_min = rr(R_MIN) + 1, cur_max = rr(R_MAX) + 1;
+    if (!lfc_may_write(armed, mode_now(), cur_min, cur_max, want_mn, want_mx)) return 0;
     if (mn > cur_max) { wr(R_MAX, mx - 1); wr(R_MIN, mn - 1); }
     else { wr(R_MIN, mn - 1); wr(R_MAX, mx - 1); }
     wr(R_MID, mn - 1);
@@ -165,8 +171,6 @@ static int native_lfc(FILE *t)
     fprintf(t, "no LFC of the firmware's own (%lu MB of kernel data scanned)\n", (unsigned long)(scanned >> 20));
     return 0;
 }
-
-/* 1 = MIN / MAX are mn / mx (lines) now: checked just before a write, so a mode change is never written over */
 
 static int sane(uint32_t mn, uint32_t mx) { return mn >= 200 && mx >= mn && mx < 0x7fff; }
 
@@ -246,86 +250,52 @@ enum { S_CLOSED, S_TOGGLE, S_TAKEOVER, S_INACTIVE, S_FG, S_TERM };
 static volatile sig_atomic_t g_term;
 static void on_term(int sig) { (void)sig; g_term = 1; }
 
-/* frame generation (ps5-mvfg): the handshake is in fghold.h. Before it, LFC read the launcher's log; that is kept for an
- * mvfg launcher that does not speak the handshake (fg_loading_legacy): from its game's start until the launcher's log
- * says frame generation is running (process names "auto-ps5-mvfg.elf" / "ps5-mvfg.elf"). Other games are not affected. */
-#define FG_MEASURING "/data/ps5-fg/state/measuring"
-#define FG_HANDSHAKE "/data/ps5-fg/state/lfc-handshake"
-#define FG_LOG "/data/ps5-fg/logs/ps5-fg-auto.txt"
-/* the running mvfg launcher's pid (0: none); *other = another mvfg payload runs */
-static int g_fgng; /* FGNG's loader runs (process name ps5-fg-ng) */
-static int g_unlockfps; /* GTA VI Unlock FPS runs (unlockfps.h) */
+/* other payloads, from one reading of the process list (about once a second): FGNG's loader (ps5-fg-ng) and GTA VI
+ * Unlock FPS (unlockfps.h) */
+static int g_fgng, g_unlockfps;
 static time_t g_game_t0; /* when lfc_run first saw this game (FGNG's start hold) */
-static int fg_procs(int *other)
+static void scan_procs(void)
 {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t len = 0;
-    *other = 0;
-    if (sysctl(mib, 4, NULL, &len, NULL, 0) || !len) return 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) || !len) return;
     len += len / 4;
     unsigned char *buf = malloc(len);
-    if (!buf || sysctl(mib, 4, buf, &len, NULL, 0)) { free(buf); return 0; }
-    int launcher = 0;
-    g_fgng = 0;
-    g_unlockfps = 0;
+    if (!buf || sysctl(mib, 4, buf, &len, NULL, 0)) { free(buf); return; }
+    int fgng = 0, unlockfps = 0;
     for (unsigned char *q = buf; q + sizeof(int) <= buf + len;) {
         const struct kinfo_proc *ki = (const struct kinfo_proc *)q;
-        if (ki->ki_structsize <= 0) break;
-        if (strstr(ki->ki_comm, "auto-ps5-mvfg") || strstr(ki->ki_tdname, "auto-ps5-mvfg"))
-            launcher = ki->ki_pid;
-        else if (strstr(ki->ki_comm, "ps5-mvfg") || strstr(ki->ki_tdname, "ps5-mvfg"))
-            *other = 1;
-        else if (strstr(ki->ki_comm, "ps5-fg-ng") || strstr(ki->ki_tdname, "ps5-fg-ng"))
-            g_fgng = 1;
-        else if (strstr(ki->ki_comm, "unlockfps") || strstr(ki->ki_tdname, "unlockfps"))
-            g_unlockfps = 1;
+        if (ki->ki_structsize <= 0 || (size_t)ki->ki_structsize > (size_t)(buf + len - q)) break;
+        if (strstr(ki->ki_comm, "ps5-fg-ng") || strstr(ki->ki_tdname, "ps5-fg-ng")) fgng = 1;
+        else if (strstr(ki->ki_comm, "unlockfps") || strstr(ki->ki_tdname, "unlockfps")) unlockfps = 1;
         q += ki->ki_structsize;
     }
     free(buf);
-    return launcher;
+    g_fgng = fgng, g_unlockfps = unlockfps;
 }
-/* the mvfg launcher's last "cycle" line: 0 = none / armed / closed, 1 = the game started or frame generation loaded
- * (loading), 2 = frame generation running */
-static int fg_log_state(void)
+/* FGNG's folders (fghold.h): 1 = there, and touched in the last FG_FRESH_S seconds */
+static int fg_mark(const char *path)
 {
-    FILE *f = fopen(FG_LOG, "r");
-    if (!f) return 0;
-    char b[2048], *last = NULL;
-    if (fseek(f, 0, SEEK_END) == 0) { const long n = ftell(f); (void)fseek(f, n > (long)sizeof b - 1 ? n - (long)sizeof b + 1 : 0, SEEK_SET); }
-    const size_t n = fread(b, 1, sizeof b - 1, f);
-    fclose(f);
-    b[n] = 0;
-    for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n"))
-        if (strstr(l, "cycle ")) last = l;
-    /* the launcher logs "the game started" only for its own title, then "frame generation loaded" / "... running";
-     * any other game leaves its last line at "armed - waiting for the game launch": LFC as usual there */
-    if (!last) return 0;
-    if (strstr(last, "frame generation running")) return 2;
-    return strstr(last, "the game started") || strstr(last, "frame generation loaded") ? 1 : 0;
+    struct stat st;
+    if (stat(path, &st)) return 0;
+    return fg_mark_live((long)(time(NULL) - st.st_mtime));
 }
-static int fg_loading_legacy(void) { return fg_log_state() == 1; }
-/* 1 = a frame generation session: an mvfg launcher (or payload) runs and its log says loaded / running (fghold.h,
- * lfc_may_engage); updated with fg_hold, about once a second */
-static int g_fg_session;
-/* why the last stand-down was: 1 = an older mvfg launcher's log (no handshake), 0 = the handshake (measuring) */
-static int g_fg_legacy;
+/* 1 = a frame generation session (lfc_may_engage); why the last stand-down was: 1 = FGNG measures, 2 = its game start.
+ * Both updated by fg_hold, about once a second */
+static int g_fg_session, g_fg_why;
 /* 1 = LFC must not touch the refresh now (fghold.h) */
 static int fg_hold(void)
 {
-    struct stat st;
-    long age = -1;
-    if (!stat(FG_MEASURING, &st)) {
-        age = (long)(time(NULL) - st.st_mtime);
-        if (age < 0) age = 0; /* the clock went back: count it as new, FG_MEASURING_MAX_S still ends it */
-    }
-    int other = 0, hs = 0;
-    const int launcher = fg_procs(&other);
-    FILE *f = launcher > 0 ? fopen(FG_HANDSHAKE, "r") : NULL;
-    if (f) { if (fscanf(f, "%d", &hs) != 1) hs = 0; fclose(f); }
-    g_fg_legacy = !(age >= 0 && age < FG_MEASURING_MAX_S);
-    g_fg_session = ((launcher > 0 || other) && fg_log_state() >= 1) || g_fgng;
-    if (fgng_hold(g_fgng, g_game_t0 ? (double)(time(NULL) - g_game_t0) : -1)) { g_fg_legacy = 2; return 1; }
-    return fg_hold_decide(age, launcher, other, hs, fg_loading_legacy);
+    scan_procs();
+    const int gen = fg_mark(FG_GENERATING);
+    g_fg_session = g_fgng || gen;
+    g_fg_why = fg_mark(FG_MEASURING) ? 1
+               : fgng_start_hold(g_fgng, g_game_t0 ? (double)(time(NULL) - g_game_t0) : -1, gen) ? 2 : 0;
+    return g_fg_why != 0;
+}
+static const char *fg_why_text(void)
+{
+    return g_fg_why == 1 ? "FGNG measures the display" : "FGNG starting with the game";
 }
 
 /* the once-a-second work of the resident payload (the display watch); 0 = no more of it */
@@ -341,6 +311,13 @@ static int stop_reason(void)
     return -1;
 }
 
+/* LFC's own range (MIN / MAX, lines) that it had to leave in the registers because the display mode changed under it
+ * (modeguard.h: never written into another mode). It is not the driver's range: never taken as a baseline, here or in
+ * the next game, until the registers read something else (0 / 0: none) */
+static uint32_t g_left_lo, g_left_hi;
+static void left_in_place(uint32_t lo, uint32_t hi) { g_left_lo = lo, g_left_hi = hi; }
+static int is_left(uint32_t mn, uint32_t mx) { return g_left_hi && mn == g_left_lo && mx == g_left_hi; }
+
 /* one game: runs until the game closes, a stop is asked, or VRR is not active (S_INACTIVE, nothing written) */
 static int session(int app)
 {
@@ -349,7 +326,8 @@ static int session(int app)
     const uint32_t ht = rr(R_HT) + 1, vt = rr(R_VT) + 1;
     uint32_t bmin = rr(R_MIN) + 1, bmax = rr(R_MAX) + 1;
     const uint32_t ctl = rr(R_CTL);
-    const int inactive = ht < 200 || vt < 200 || !sane(bmin, bmax) || bmin >= bmax || (ctl & 3) != 3;
+    if (!is_left(bmin, bmax)) left_in_place(0, 0);
+    const int inactive = ht < 200 || vt < 200 || !sane(bmin, bmax) || bmin >= bmax || (ctl & 3) != 3 || is_left(bmin, bmax);
     const int state = inactive ? S_INACTIVE : fg_hold() ? S_FG : 0;
     lfc_mode_t armed = {ht, vt, ctl};
     /* Preserve the last sampled mode even if the game never gets past the startup hold. */
@@ -357,7 +335,8 @@ static int session(int app)
         ht != logged_mode.ht || vt != logged_mode.vt || ctl != logged_mode.ctl) {
         fprintf(t, "%s game %#x: OTG0 H_TOTAL %u V_TOTAL %u MIN %u MAX %u CONTROL %#x, %s\n",
                 ts(), (unsigned)app, ht, vt, bmin, bmax, ctl,
-                inactive ? "VRR not active, waiting" : state == S_FG ? "VRR active, LFC waiting for FG" : "LFC armed");
+                is_left(bmin, bmax) ? "LFC's range from before a mode change is still there, waiting for the driver's"
+                : inactive ? "VRR not active, waiting" : state == S_FG ? "VRR active, LFC waiting for FG" : "LFC armed");
         sync_log();
         logged_app = app;
         logged_state = state;
@@ -365,16 +344,20 @@ static int session(int app)
     }
     if (state) return state;
     lfc_active(1);
+    const int window = access(LFC_EVEN, F_OK) != 0; /* target.h: the window, or the even lock with LFC_EVEN */
 
     double tpl = 0;                         /* TSC ticks per line */
     uint64_t fl[6] = {0};                   /* last flip TSCs */
     int nfl = 0, active = 0, foreign = 0, switches = 0, writes = 0, rc = S_CLOSED;
-    uint32_t cur = 0, last_frame = rr(R_FRAME), surf[NHUBP], hits[NHUBP] = {0}, prev_hits[NHUBP] = {0};
+    uint32_t cur = 0, cur_lo = 0, last_frame = rr(R_FRAME), surf[NHUBP], hits[NHUBP] = {0}, prev_hits[NHUBP] = {0};
     int game = -1;
     for (int n = 0; n < NHUBP; n++) surf[n] = rr(R_SURF(n));
     uint64_t next_pick = sceKernelReadTsc() + (uint64_t)hz, next_check = next_pick, next_fast = next_pick;
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
+    /* hands off, per status line: how often the range changed, and the MIN / MAX seen */
+    unsigned fchg = 0;
+    uint32_t fs_mn_lo = ~0u, fs_mn_hi = 0, fs_mx_lo = ~0u, fs_mx_hi = 0;
     double flast = 0, favg = 0;
     uint64_t fl_used = 0, calm_since = 0, low_since = 0;
     int idle = 0, idles = 0, held_logged = 0, timed = 0; /* timed: last_frame_tsc is a refresh's start */
@@ -439,19 +422,32 @@ static int session(int app)
             }
             /* ownership check (every LFC_RANGE_EVERY passes; a write checks again first) */
             const int check = foreign || pass % LFC_RANGE_EVERY == 0;
-            const uint32_t want = active && cur ? cur : bmax; /* MAX as we left it (cur = 0: not written yet) */
-            const uint32_t mn = check ? rr(R_MIN) + 1 : bmin, mx = check ? rr(R_MAX) + 1 : want;
-            const int ours = mn == bmin && mx == want;
+            /* the range as LFC left it: its own (cur_lo / cur), else the baseline (cur = 0: nothing written yet) */
+            const uint32_t want_mn = active && cur ? cur_lo : bmin, want_mx = active && cur ? cur : bmax;
+            const uint32_t mn = check ? rr(R_MIN) + 1 : want_mn, mx = check ? rr(R_MAX) + 1 : want_mx;
+            /* hands off: every reading, the baseline's too, has to stay put for 2 s before LFC takes it (13.60's own
+               LFC rewrites MAX on every frame below the range: LFC stays out of that, with one log line) */
+            const int ours = !foreign && mn == want_mn && mx == want_mx;
             if (!ours) {
                 if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); sync_log(); }
-                if (!foreign || mn != fmn || mx != fmx) { foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; cur = 0; }
-                else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx) {
-                    bmin = mn; bmax = mx; foreign = 0; nfl = 0;
-                    armed = mode_now(); /* (a new mode: this is the one LFC may write into from now on) */
-                    fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt); sync_log();
+                if (mn < fs_mn_lo) fs_mn_lo = mn;
+                if (mn > fs_mn_hi) fs_mn_hi = mn;
+                if (mx < fs_mx_lo) fs_mx_lo = mx;
+                if (mx > fs_mx_hi) fs_mx_hi = mx;
+                if (!foreign || mn != fmn || mx != fmx) {
+                    fchg++;
+                    foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; cur = cur_lo = 0;
                 }
-            } else if (!foreign && tpl > 0) {
-                /* frame time in lines: median of the last 3 intervals */
+                else if (now - stable_since > (uint64_t)(2 * hz) && sane(mn, mx) && mn < mx && !is_left(mn, mx)) {
+                    const int back = mn == bmin && mx == bmax && lfc_same_mode(armed, mode_now());
+                    bmin = mn; bmax = mx; foreign = 0; nfl = 0; favg = 0; low_since = 0; held_logged = 0; calm_since = 0;
+                    armed = mode_now(); /* (a new mode: this is the one LFC may write into from now on) */
+                    if (back) fprintf(t, "%s registers back to %u/%u for 2 s, LFC watching again\n", ts(), bmin, bmax);
+                    else fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt);
+                    sync_log();
+                }
+            } else if (tpl > 0) {
+                /* frame time in lines, from the last 5 flip intervals (smoothed below) */
                 double F = 0;
                 const int stale = game < 0 || (nfl && (double)(now - fl[5]) > 4.0 * bmax * tpl);
                 if (nfl == 6 && !stale) {
@@ -459,11 +455,20 @@ static int session(int app)
                     for (int i = 0; i < 5; i++) iv[i] = (double)(fl[i + 1] - fl[i]);
                     for (int i = 1; i < 5; i++)
                         for (int j = i; j > 0 && iv[j] < iv[j - 1]; j--) { const double x = iv[j]; iv[j] = iv[j - 1]; iv[j - 1] = x; }
-                    const double med = iv[2] / tpl, last_iv = (double)(fl[5] - fl[4]) / tpl;
-                    /* smoothed average (~20 frames); a frame more than 40% off the median (hitch) is ignored;
-                       a sustained change (median 25% away from the average) resets it so real fps changes are followed fast */
+                    /* Without LFC the median and the last interval, which a hitch does not move. Under LFC's range
+                       the frames are shown on its refreshes, so each interval is a whole number of them (40 fps on a
+                       1455-line lock: 1455 and 2910) and neither the median nor the hitch filter is the frame time
+                       (they settle on the long ones and the lock stays where it was, off by 8%: a steady judder). The
+                       mean of the 5 intervals is the frame time there (frames are not shown faster than they come) */
+                    const int locked = active && cur;
+                    const double mean = (double)(fl[5] - fl[0]) / 5 / tpl, last_iv = (double)(fl[5] - fl[4]) / tpl;
+                    const double med = locked ? mean : iv[2] / tpl;
+                    /* smoothed average (~20 frames); without LFC a frame more than 40% off the median (hitch) is
+                       ignored; a sustained change (median 25% away from the average) resets it so real fps changes are
+                       followed fast */
                     if (!favg || med > favg * 1.25 || med < favg * 0.75) favg = med;
-                    else if (fl[5] != fl_used && last_iv > med * 0.6 && last_iv < med * 1.4) favg = favg * 0.95 + last_iv * 0.05;
+                    else if (fl[5] != fl_used && (locked || (last_iv > med * 0.6 && last_iv < med * 1.4)))
+                        favg = favg * 0.95 + (locked ? mean : last_iv) * 0.05;
                     fl_used = fl[5];
                     F = favg;
                     flast = F;
@@ -478,7 +483,9 @@ static int session(int app)
                 }
                 /* LFC on: the frame time past 0.92 x MAX; during a frame generation session only once that has lasted
                    FG_ENGAGE_S (fghold.h: a pause in generation must not lock the refresh under it) */
-                if (!active && F > 0.92 * bmax) {
+                uint32_t lo = 0;
+                const uint32_t p = F > 0 ? lfc_target(F, bmin, bmax, window, &lo) : 0; /* 0: VRR shows F as it is */
+                if (!active && F > 0.92 * bmax && p) {
                     if (!low_since) low_since = now;
                     const double low_s = (double)(now - low_since) / hz;
                     if (lfc_may_engage(low_s, g_fg_session)) {
@@ -500,22 +507,24 @@ static int session(int app)
                     low_since = 0;
                     held_logged = 0;
                 }
-                if (active && (stale || (F > 0 && F < 0.85 * bmax))) {
+                if (active && (stale || (F > 0 && (F < 0.85 * bmax || !p)))) {
                     fprintf(t, "%s LFC off: %s\n", ts(), stale ? "no flips on the plane (stale)" : "frame time back inside the range");
                     if (!stale) fprintf(t, "%s   frame %.1f ms (%.1f fps)\n", ts(), F * tpl * 1000 / hz, hz / (F * tpl));
                     sync_log();
                     low_since = 0;
-                    if (set_range_guarded(armed, bmin, cur, bmin, bmax)) writes++;
-                    else { fprintf(t, "%s the display mode changed: range left to the system\n", ts()); sync_log(); }
+                    if (cur) { /* (cur 0: nothing written yet) */
+                        if (set_range_guarded(armed, cur_lo, cur, bmin, bmax)) writes++;
+                        else { fprintf(t, "%s the display mode changed: range left to the system\n", ts()); sync_log(); left_in_place(cur_lo, cur); }
+                    }
                     active = 0;
-                    cur = 0;
+                    cur = cur_lo = 0;
                 } else if (active && F > 0) {
-                    const uint32_t p = lfc_target_max(F, bmin, bmax);   /* only MAX is lowered (target.h) */
-                    if (!cur || (p > cur ? p - cur : cur - p) * 100 > 3 * cur) {
-                        if (set_range_guarded(armed, bmin, cur ? cur : bmax, bmin, p)) { writes++; cur = p; }
+                    if (lfc_retarget(p, cur)) {
+                        if (set_range_guarded(armed, cur ? cur_lo : bmin, cur ? cur : bmax, lo, p)) { writes++; cur = p; cur_lo = lo; }
                         else {   /* the mode changed or someone wrote the range: hands off (the ownership check takes it from here) */
                             fprintf(t, "%s the display mode changed: LFC off, hands off\n", ts()); sync_log();
-                            active = 0; cur = 0; foreign = 1; fmn = rr(R_MIN) + 1; fmx = rr(R_MAX) + 1; stable_since = now;
+                            if (cur) left_in_place(cur_lo, cur);
+                            active = 0; cur = cur_lo = 0; foreign = 1; fmn = rr(R_MIN) + 1; fmx = rr(R_MAX) + 1; stable_since = now;
                         }
                     }
                 }
@@ -524,13 +533,13 @@ static int session(int app)
         if (now >= next_fast) {   /* a game closing changes the mode soon after: stop writing at once */
             next_fast = now + (uint64_t)(hz / 10);
             if (sceSystemServiceGetAppIdOfRunningBigApp() != app) { rc = S_CLOSED; break; }
+            if (fg_mark(FG_MEASURING)) { g_fg_why = 1; rc = S_FG; break; } /* the range back before FGNG's vblank waits */
         }
         if (now >= next_check) {
             next_check = now + (uint64_t)hz;
             tick();
             const int sr = stop_reason();
             if (sr >= 0) { rc = sr; break; }
-            if (sceSystemServiceGetAppIdOfRunningBigApp() != app) { rc = S_CLOSED; break; }
             if (fg_hold()) { rc = S_FG; break; }
             (void)utimes(LFC_ACTIVE, NULL);
         }
@@ -545,21 +554,26 @@ static int session(int app)
             fprintf(t, "%s status: %s%s%s plane %d (%u flips/s) frame %.0f lines (%.1f ms) target %u lines (%.1f Hz) | line %.3f us | switches %d writes %d slow polls %d\n",
                     ts(), active ? "LFC" : "VRR", foreign ? " (hands off)" : "", idle ? " (slow poll)" : "", game, game >= 0 ? prev_hits[game] : 0, flast,
                     flast * tpl * 1000 / hz, cur, cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes, idles);
+            if (foreign && fs_mx_hi)   /* who else writes the range, and how: once a frame (13.60's own) or once */
+                fprintf(t, "%s   hands off: range changed %u times in 5 s, MIN %u-%u MAX %u-%u\n", ts(), fchg, fs_mn_lo,
+                        fs_mn_hi, fs_mx_lo, fs_mx_hi);
+            fchg = 0; fs_mn_lo = fs_mx_lo = ~0u; fs_mn_hi = fs_mx_hi = 0;
             fflush(t);
         }
         usleep(idle ? LFC_IDLE_US : 500);
     }
     /* put the range back only if LFC's range is still there, untouched, in the same mode (modeguard.h): a closing game
        has often changed the mode already, and the old range written into the new mode can stall the display */
-    const lfc_mode_t end_mode = mode_now();
-    const uint32_t emn = rr(R_MIN) + 1, emx = rr(R_MAX) + 1;
-    if (!foreign && lfc_restore_at_end(active, bmin, cur, armed, end_mode, emn, emx)) (void)set_range_guarded(armed, bmin, cur, bmin, bmax);
-    else if (active) fprintf(t, "%s range left as the system set it (%u/%u, V_TOTAL %u, was %u)\n", ts(), emn, emx, end_mode.vt, armed.vt);
-    lfc_active(0); /* after the range is back: mvfg measures once this is gone */
+    if (!foreign && active && cur && !set_range_guarded(armed, cur_lo, cur, bmin, bmax)) {
+        left_in_place(cur_lo, cur);
+        fprintf(t, "%s range left as the system set it (%u/%u, V_TOTAL %u, was %u)\n", ts(), rr(R_MIN) + 1, rr(R_MAX) + 1,
+                rr(R_VT) + 1, armed.vt);
+    }
+    lfc_active(0); /* after the range is back */
     if (t) {
         fprintf(t, "%s %s, registers %u/%u\n", ts(), rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
                     : rc == S_TERM ? "stopped by SIGTERM"
-                    : rc == S_FG ? (g_fg_legacy == 2 ? "FGNG starting with the game, LFC stands down" : g_fg_legacy ? "frame generation loading (an older mvfg), LFC stands down" : "frame generation measuring the refresh, LFC stands down") : "game closed",
+                    : rc == S_FG ? fg_why_text() : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
         sync_log();
     }
@@ -592,8 +606,7 @@ void lfc_run(int (*every_second)(void))
         if (app != last_app) {
             last_app = app;
             g_game_t0 = app > 0 && app != -1 ? time(NULL) : 0;
-            int other;
-            (void)fg_procs(&other);
+            scan_procs();
             if (g_game_t0 && g_unlockfps && unlockfps_risky(1)) {   /* (vrr-on refuses this at start; this is a late one) */
                 fprintf(t, "%s game %#x: %s\n", ts(), (unsigned)app, UNLOCKFPS_WARN);
                 sync_log();
@@ -608,8 +621,12 @@ void lfc_run(int (*every_second)(void))
                 fprintf(t, "LFC turned off\n");
                 note("LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
             }
-            if (rc == S_FG && !fg_logged) { fprintf(t, g_fg_legacy == 2 ? "FGNG starting with the game: LFC stands down for its first %d s\n" : g_fg_legacy ? "frame generation loading (an older mvfg): LFC stands down until it runs\n" : "frame generation measuring the refresh: LFC stands down until it is done\n", FGNG_START_HOLD_S); fflush(t); }
-            fg_logged = rc == S_FG;
+            if (rc == S_FG && fg_logged != g_fg_why) {
+                if (g_fg_why == 2) fprintf(t, "%s FGNG starting with the game: LFC stands down (up to %d s, until frame generation runs)\n", ts(), FGNG_START_HOLD_S);
+                else fprintf(t, "%s FGNG measures the display: LFC stands down until it is done\n", ts());
+                fflush(t);
+            }
+            fg_logged = rc == S_FG ? g_fg_why : 0;
         }
         (void)utimes(LOGFILE, NULL); /* heartbeat: a running daemon is one whose log changed in the last 7 s */
         usleep(1000000);

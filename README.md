@@ -17,10 +17,17 @@ or files changes, and a reboot undoes it.
 
 You'll get "VRR on (FreeSync 48-165 Hz)" or similar. Lasts until reboot; add it to your autoloader.
 
-- **LFC built in**: below your display's VRR range, frames repeat evenly (30 fps → steady 60 Hz, no flicker).
-  Send `vrr-on.elf` again to toggle it. Newer firmware (e.g. 13.60) has Sony's own LFC too; to use Sony's instead,
-  create `/data/ps5-vrr-unlock/lfc-native`.
+- **LFC built in**: below your display's VRR range, frames are repeated so VRR keeps working (no stutter or blanking).
+  Send `vrr-on.elf` again to toggle it. Where the console adjusts the range itself (13.60 does in some games, e.g.
+  GTA 6), LFC steps aside on its own. To never use this LFC where the firmware has its own, create
+  `/data/ps5-vrr-unlock/lfc-native`.
 - **Display popup**: switching monitor, input or cable shows the new VRR range. Off: create `/data/ps5-vrr-unlock/nowatch`.
+- **LFC style**: by default frames are shown as soon as they come (smoothest, lowest delay). If your monitor flickers
+  in dark scenes at low fps, create `/data/ps5-vrr-unlock/lfc-even`: every repeated refresh then has the same length.
+- **With [FGNG](https://github.com/Swordpdf/ps5-fgng) frame generation**: LFC steps aside while FGNG starts a game and
+  while it measures the display, and in a pause of frame generation it waits 3 s before it locks. With an FGNG that has
+  the VRR hold ([#267](https://github.com/Swordpdf/ps5-fgng/pull/267)) LFC is back as soon as frame generation runs;
+  without it, after the first 45 s of each game.
 
 ## Support
 
@@ -49,7 +56,7 @@ Host tests: `tests/unit.sh`, or `tests/run.sh <folder>...` with `vrr-probe` copi
 
 ## Credits
 
-LFC idea from HSgod's [ViceTuner](https://github.com/HSgod/ps5-fpsunlocker-gta6).
+LFC idea from HSgod's [ViceTuner](https://github.com/HSgod/ps5-fpsunlocker-gta6). Original by [hadobedo](https://github.com/hadobedo/ps5-freesync-vrr-unlock).
 
 ## License
 

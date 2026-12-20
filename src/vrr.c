@@ -92,32 +92,51 @@ static void fail(void)
 /* ---- the SceSysAvControl process ---- */
 static pid_t g_pid;
 
-/* the lowest pid whose process name contains `name`, -1 if none: one reading of the process list */
+/* the lowest pid whose process name contains `name`, -1 if none: asked pid by pid (the way tested on 4.51 and 13.60;
+ * the name at +0x1bf, ki_comm in FreeBSD 11's kinfo_proc) */
+static pid_t find_pid_each(const char *name)
+{
+    for (pid_t p = 1; p < 4096; p++) {
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p};
+        unsigned char kp[2048];
+        size_t len = sizeof kp;
+        if (sysctl(mib, 4, kp, &len, NULL, 0) || len < 0x1bf + 20)
+            continue;
+        if (strstr((const char *)kp + 0x1bf, name))
+            return p;
+    }
+    return -1;
+}
+/* the same from one reading of the process list; pid by pid only where that list cannot be read (not when the name
+ * is simply not running: that would be 4095 calls for every payload looked for that is not there) */
 static pid_t find_pid(const char *name)
 {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t len = 0;
     if (sysctl(mib, 4, NULL, &len, NULL, 0) || !len)
-        return -1;
+        return find_pid_each(name);
     len += len / 4; /* processes can start between the two calls */
     unsigned char *buf = malloc(len);
     if (!buf || sysctl(mib, 4, buf, &len, NULL, 0)) {
         free(buf);
-        return -1;
+        return find_pid_each(name);
     }
     pid_t found = -1;
+    int listed = 0;
     for (size_t o = 0; o + sizeof(int) <= len;) {
         const struct kinfo_proc *ki = (const struct kinfo_proc *)(buf + o);
         const int ss = ki->ki_structsize;
         if (ss <= 0 || (size_t)ss > len - o)
             break;
-        if ((size_t)ss >= offsetof(struct kinfo_proc, ki_comm) + sizeof ki->ki_comm && strstr(ki->ki_comm, name) &&
-            (found < 0 || ki->ki_pid < found))
+        if ((size_t)ss < offsetof(struct kinfo_proc, ki_comm) + sizeof ki->ki_comm)
+            break; /* not the record layout the SDK knows */
+        listed++;
+        if (strstr(ki->ki_comm, name) && (found < 0 || ki->ki_pid < found))
             found = ki->ki_pid;
         o += (size_t)ss;
     }
     free(buf);
-    return found;
+    return listed ? found : find_pid_each(name);
 }
 static uint32_t rd(uint64_t a) { uint32_t v = 0xdeadbeef; kernel_proc_copyout(g_pid, a, &v, 4); return v; }
 
