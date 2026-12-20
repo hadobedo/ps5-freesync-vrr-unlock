@@ -1,7 +1,8 @@
 # Host tests (no console needed) and a real build of vrr-on.elf and vrr-probe.elf with the PS5 payload SDK.
 # Pushing a version tag (v*) also attaches the two .elf files to that tag's GitHub release, creating it if needed.
 # Actions > tests > Run workflow (on main, with a new tag such as v1.3.5) does the same without git: the tests and the
-# build run, then the tag is made on the tested commit and the release goes up with its files in one step.
+# build run, then the tag is made on the tested commit and the release goes up with its files in one step. Its title is
+# "FreeSync VRR <tag>"; the optional summary goes above GitHub's list of the pull requests merged since the last release.
 name: tests
 on:
   push: # branches other than main are checked through their pull request
@@ -13,6 +14,10 @@ on:
       tag:
         description: 'New release tag on main, e.g. v1.3.5'
         required: true
+        type: string
+      notes:
+        description: 'Summary for the release notes (optional; the list of merged pull requests is added below it)'
+        required: false
         type: string
 concurrency: # a newer push to a pull request cancels its older run
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -68,6 +73,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
+          NOTES: ${{ inputs.notes }}
         run: |
           # releases are immutable once published: a new one goes up with its files; a draft made by hand
           # gets these files and is published; a published one is left as it is
@@ -77,14 +83,19 @@ jobs:
             if ! [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then   # (the whole input, bash: the default shell here)
               echo "::error::tag '$t' is not like v1.3.5"; exit 1
             fi
+          fi
+          # a new release: "FreeSync VRR <tag>", the summary (if one was given) above GitHub's list of merged pull requests
+          new=(--title "FreeSync VRR $t" --generate-notes)
+          if [ -n "$NOTES" ]; then new+=(--notes "$NOTES"); fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             if ! gh api "repos/$GH_REPO/git/ref/tags/$t" > /dev/null 2>&1; then
               # a new tag: made on the commit just tested and built, together with the release and its files
-              gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --target "$GITHUB_SHA" --generate-notes
+              gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --target "$GITHUB_SHA" "${new[@]}"
               exit 0
             fi
           fi
           if ! gh release view "$t" > /dev/null 2>&1; then
-            gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --verify-tag --generate-notes
+            gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --verify-tag "${new[@]}"
           elif [ "$(gh release view "$t" --json isDraft -q .isDraft)" = true ]; then
             gh release upload "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --clobber
             gh release edit "$t" --draft=false
