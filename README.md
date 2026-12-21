@@ -8,51 +8,195 @@
 The PS5 has FreeSync built in, Sony just keeps it off :P This switches it on. Memory only: nothing in system settings
 or files changes, and a reboot undoes it.
 
-## How to use
+**In plain words:** with VRR (variable refresh rate) your screen waits for each new frame from the game instead of
+refreshing at a fixed rate. That means no tearing and much less stutter when the frame rate moves around, for example
+between 45 and 60 fps. Many PC monitors do this over HDMI with AMD FreeSync. The PS5 can too, but Sony only turns VRR
+on for HDMI 2.1 displays. This payload turns it on for FreeSync monitors.
+
+- [What you need](#what-you-need)
+- [Quick start](#quick-start)
+- [What the messages mean](#what-the-messages-mean)
+- [Getting the best range](#getting-the-best-range)
+- [LFC: low frame rates](#lfc-low-frame-rates)
+- [Options](#options)
+- [With other payloads](#with-other-payloads)
+- [Troubleshooting](#troubleshooting)
+- [Reporting a problem](#reporting-a-problem)
+- [Build](#build)
+
+## What you need
+
+- **A jailbroken PS5** with a payload loader (the kind you send `.elf` files to, usually on port 9021).
+- **A FreeSync monitor or TV on HDMI**, with FreeSync (sometimes called Adaptive-Sync) turned on in the monitor's own
+  menu. Some monitors only have it on some HDMI inputs. A direct cable is best: switches and capture cards in between
+  can hide it.
+- **A supported firmware:**
+
+| Firmware | Status |
+| --- | --- |
+| 4.51 | Tested by the author (FreeSync 48–165 Hz) |
+| 13.60 | Tested by a user (FreeSync 60–165 Hz, HDMI 2.0) |
+| Others | Should work: it finds what it needs on its own. If it can't, it changes nothing and tells you |
+
+On firmware 5.02 and newer, HDMI 2.1 VRR TVs already work with Sony's own VRR setting and don't need this. LFC still
+runs for them, and it can help below the TV's range. On firmware 5.00 and older, the PS5 has no VRR option at all, and
+this turns VRR on for HDMI 2.1 TVs as well.
+
+## Quick start
 
 1. Jailbreak.
-2. Send `vrr-on.elf` (from [Releases](../../releases/latest)) to port 9021.
-3. FW 5.02+: if VRR doesn't kick in, set Settings > Screen and Video > Video Output > VRR to Automatic (once).
-4. Launch your game.
+2. Download `vrr-on.elf` from [Releases](../../releases/latest).
+3. Send `vrr-on.elf` to your payload loader (port 9021).
+4. Wait for the notification, for example **"VRR on (FreeSync 48-165 Hz) + LFC."**
+5. Firmware 5.02 and newer: if VRR doesn't kick in, set Settings > Screen and Video > Video Output > VRR to
+   **Automatic**. You only need to do this once.
+6. Launch your game. If it was already running, restart it: a running game keeps the video mode it started with.
 
-You'll get "VRR on (FreeSync 48-165 Hz)" or similar. Lasts until reboot; add it to your autoloader.
+It lasts until you reboot. To have it every boot, add `vrr-on.elf` to your autoloader. Load it **once** per boot:
+sending it a second time turns LFC off (see [LFC](#lfc-low-frame-rates)).
 
-- **LFC built in**: below your display's VRR range, frames are repeated so VRR keeps working (no stutter or blanking).
-  Send `vrr-on.elf` again to toggle it. Where the console adjusts the range itself (13.60 does in some games, e.g.
-  GTA 6), LFC steps aside on its own. To never use this LFC where the firmware has its own, create
-  `/data/ps5-vrr-unlock/lfc-native`.
-- **Display popup**: switching monitor, input or cable shows the new VRR range. Off: create `/data/ps5-vrr-unlock/nowatch`.
-- **LFC style**: by default frames are shown as soon as they come (smoothest, lowest delay). If your monitor flickers
-  in dark scenes at low fps, create `/data/ps5-vrr-unlock/lfc-even`: every repeated refresh then has the same length.
-- **With [FGNG](https://github.com/Swordpdf/ps5-fgng) frame generation**: LFC steps aside while FGNG starts a game and
-  while it measures the display, and in a pause of frame generation it waits 3 s before it locks. With an FGNG that has
-  the VRR hold ([#267](https://github.com/Swordpdf/ps5-fgng/pull/267)) LFC is back as soon as frame generation runs;
-  without it, after the first 45 s of each game.
+**How to check that VRR works:** many FreeSync monitors can show the current refresh rate in their menu or as an
+overlay. In a game whose frame rate moves, that number should move with it.
 
-## Support
+The release has two files:
 
-| FW | Status |
+| File | What it does |
 | --- | --- |
-| 4.51 | Tested (FreeSync 48–165 Hz) |
-| 13.60 | Tested by a user (FreeSync 60–165 Hz) |
-| Others | Should work; changes nothing if it can't |
+| `vrr-on.elf` | Turns VRR on, then stays running for LFC and the display popups |
+| `vrr-probe.elf` | Only reads and writes a report to `/data/vrr-probe.txt`. It never changes anything. Use it for a bug report |
 
-Needs FreeSync over HDMI. HDMI 2.1 VRR displays on FW 5.02+ don't need this, but may benefit from LFC.
+## What the messages mean
+
+| Notification | What to do |
+| --- | --- |
+| VRR on (FreeSync 48-165 Hz) + LFC. | Working. Launch your game (restart it if it's already running) |
+| VRR on (untested firmware) + LFC. | Working on a firmware nobody has tested yet. Please report how it goes |
+| ...if VRR is not active, restart the game once. | Firmware 4.51 only: a game may get VRR from its second launch |
+| VRR: this display reports no FreeSync or HDMI 2.1 VRR. | Turn FreeSync on in the monitor's own menu (or try another HDMI input), then send again |
+| VRR: this display has HDMI 2.1 VRR (+ LFC). | Your TV doesn't need this: use the PS5's own VRR setting. LFC still runs |
+| VRR: this firmware is not supported yet. | Nothing was changed. Send `vrr-probe.elf` and [report it](#reporting-a-problem) |
+| VRR: could not apply. Nothing changed. | Look at `/data/ps5-vrr-unlock.txt` and [report it](#reporting-a-problem) |
+| VRR: could not apply. Part was changed: reboot before trying again. | Reboot first, then [report it](#reporting-a-problem) |
+| VRR: not turned on. unlockfps is set to 60 Hz... | See [GTA VI Unlock FPS](#gta-vi-unlock-fps) |
+| LFC off. VRR stays on until reboot. | You sent `vrr-on.elf` again. Send it once more to turn LFC back on |
+| LFC on. | LFC is back on |
+
+On 4.51 and 13.60, switching monitor, input or cable shows the new range in a popup, for example
+"VRR on (FreeSync 48-144 Hz).". You can turn the popups off ([Options](#options)).
+
+## Getting the best range
+
+VRR only works between the lowest and highest refresh rate of its range, for example 48 to 120 Hz. **The top of the
+range is the PS5's output refresh, not your monitor's maximum.** So a 48–165 Hz monitor at 120 Hz output gets
+48–120 Hz.
+
+- **Use 120 Hz output.** Turn on 120 Hz output in Settings > Screen and Video > Video Output, and pick the game's 120
+  Hz or performance mode if it has one. That gives the widest range.
+- **60 Hz output gives a narrow range** (48–60 Hz), where VRR and LFC can do much less. A monitor whose range starts at
+  60 Hz gets no VRR at all at 60 Hz output.
+- **HDMI 2.0 limits:** 120 Hz works at 1080p and 1440p. 4K only goes up to 60 Hz. HDR at 1440p120 or 4K60 is sent as
+  4:2:2.
+
+## LFC: low frame rates
+
+When a game drops below the bottom of your VRR range (say under 48 fps on a 48 Hz floor), VRR alone can't follow it,
+and you get stutter or even a black screen on some monitors. LFC (low framerate compensation) fixes that: it shows
+each frame two, three or more times, so the screen stays inside its range. At 40 fps on a 48–120 Hz range, for
+example, every frame is shown on 2 refreshes, and at 25 fps on 3.
+
+- **LFC is on by default.** It switches itself on just above the bottom of your range and off again once the frame
+  rate is back up. Between games it does nothing.
+- **Turn it off or on:** send `vrr-on.elf` again while it's running. VRR stays on either way.
+- **When the console manages the range itself** (13.60 does in some games, for example GTA 6), LFC steps aside on its
+  own and takes over again once the range has been left alone for 2 seconds. You don't need to do anything.
+
+### LFC styles: Window and Even
+
+| Style | How it works | Pick it when |
+| --- | --- | --- |
+| **Window** (default) | Frames show as soon as they are ready. Lowest delay, and it copes best when the frame rate wobbles | Almost always |
+| **Even** | Every repeated refresh has exactly the same length | Your monitor flickers in dark scenes at low fps with Window |
+
+To use Even, create the `lfc-even` switch ([Options](#options)). It takes effect the next time you start a game. Delete
+it to go back to Window.
+
+## Options
+
+Options are empty files (or folders) in `/data/ps5-vrr-unlock/` on the console. Create them with an FTP client or a
+file manager. Their content doesn't matter, only the name. Create the folder too if it isn't there yet.
+
+| Name | What it does | When it takes effect |
+| --- | --- | --- |
+| `lfc-even` | LFC style **Even** instead of Window | Next game start |
+| `lfc-native` | Uses Sony's own LFC instead of this one, on firmware that has one (13.60 does). On firmware without it, this LFC runs anyway | Next boot (send `vrr-on.elf` after rebooting) |
+| `nowatch` | No popup when you switch monitor, input or cable | Next boot |
+
+Delete the file to undo it.
+
+## With other payloads
+
+### FGNG frame generation
+
+[FGNG](https://github.com/Swordpdf/ps5-fgng) and LFC work together. LFC steps aside while FGNG starts a game and while
+it measures your display, and when frame generation pauses it waits 3 s before it locks the refresh. With an FGNG
+that has the VRR hold ([#267](https://github.com/Swordpdf/ps5-fgng/pull/267)), LFC is back as soon as frame generation
+runs. Without it, LFC waits for the first 45 s of each game.
+
+### GTA VI Unlock FPS
+
+GTA VI Unlock FPS set to a fixed 60 Hz (`refresh_hz=60`) together with VRR crashes the console when GTA VI starts. So
+`vrr-on.elf` doesn't turn VRR on while that setting is used, and warns you if it shows up later. Fix: set
+`refresh_hz=auto` in `/data/gtavi-unlockfps/fps.txt`, then send `vrr-on.elf` again.
 
 ## Troubleshooting
 
-- **"No FreeSync or HDMI 2.1 VRR"**: turn FreeSync on in the monitor's menu (some HDMI inputs lack it), send again.
-- **No VRR in game**: restart the game; FW 5.02+: VRR setting on Automatic; fps must be inside the HDMI FreeSync range.
-- **Flicker at low fps**: see `/data/vrr-lfcd.txt`.
-- **"Could not apply"**: see `/data/ps5-vrr-unlock.txt`; reboot first if it says part was changed.
-- **Still stuck**: send `vrr-probe.elf` (read-only) and [open an issue](../../issues/new/choose) with
-  `/data/vrr-probe.txt`, your FW and monitor. Don't post the `/data/vrr-probe/` folder (Sony's code).
+- **No notification at all:** check that your payload loader is running and that you sent to the right port.
+- **"No FreeSync or HDMI 2.1 VRR":** turn FreeSync on in the monitor's own menu. Try another HDMI input (some don't
+  have it) and a direct cable without a switch. Then send again.
+- **"VRR on", but the refresh doesn't follow the game:**
+  - Restart the game. A game that was already running keeps its old video mode.
+  - On 4.51, start the game a second time.
+  - On 5.02 and newer, set Settings > Screen and Video > Video Output > VRR to Automatic.
+  - Check that the frame rate is inside your range: see [Getting the best range](#getting-the-best-range). At 60 Hz
+    output the range is narrow, or missing on 60 Hz-floor monitors.
+- **Flicker at low fps:** try the **Even** style ([LFC styles](#lfc-styles-window-and-even)). If it still flickers,
+  turn LFC off (send `vrr-on.elf` again) and [report it](#reporting-a-problem) with `/data/vrr-lfcd.txt`.
+- **"LFC off" popup you didn't expect:** `vrr-on.elf` was sent twice, for example by your autoloader and by hand.
+  Send it once more to turn LFC back on, and load it only once per boot.
+- **"Could not apply":** see `/data/ps5-vrr-unlock.txt`. If the message says part was changed, reboot before you try
+  again.
+- **Still stuck:** see [Reporting a problem](#reporting-a-problem).
+
+## Reporting a problem
+
+1. Send `vrr-probe.elf` (it only reads, so it's safe even with VRR on). Wait for "VRR probe: ...".
+2. Copy these files from the console (FTP or a file manager):
+
+   | File | What's in it | When to send it |
+   | --- | --- | --- |
+   | `/data/vrr-probe.txt` | The probe report | Always |
+   | `/data/ps5-vrr-unlock.txt` | What `vrr-on.elf` did on each run | Always, if it exists |
+   | `/data/vrr-lfcd.txt` | The LFC log of this boot | For LFC problems (flicker, stutter at low fps) |
+   | `/data/vrr-lfcd-prev.txt` | The LFC log of the boot before | After a crash. It moves here the next time `vrr-on.elf` runs, so before that it's still `vrr-lfcd.txt` |
+
+3. [Open an issue](../../issues/new/choose) with the "Not working" form: your firmware, your monitor (model and
+   FreeSync range), the connection, what the notifications said, and the files above. You can attach the `.txt` files
+   or a zip of them.
+
+**Don't post the `/data/vrr-probe/` folder.** The probe also saves a memory copy of the console's video service there.
+That's Sony's code: share it only if a developer asks, and only privately.
 
 ## Build
 
+For developers. Needs the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) (CI uses v0.50):
+
     PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk ./build.sh
 
-Host tests: `tests/unit.sh`, or `tests/run.sh <folder>...` with `vrr-probe` copies.
+With several LLVM versions installed, point the SDK at one with `LLVM_CONFIG` (CI uses `/usr/bin/llvm-config-18`).
+The build makes `out/vrr-on.elf` and `out/vrr-probe.elf`.
+
+Host tests: `tests/unit.sh`, or `tests/run.sh <folder>...` with `vrr-probe` copies. How LFC's numbers were worked out:
+[tools/lfc-calc.md](tools/lfc-calc.md). What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 
