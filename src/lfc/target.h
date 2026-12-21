@@ -7,10 +7,18 @@
  *    longest one, as AMD's own LFC does (no brightness change between refreshes on panels whose brightness follows the
  *    refresh time). A frame that comes a little late waits for the next refresh boundary.
  *  - the window (default): MIN stays bmin and only MAX is lowered. The display repeats the last frame every MAX lines
- *    and can show the new one anywhere from (k - 1) x MAX + bmin to k x MAX, so
- *    MAX = (2F - bmin) / (2k - 1) puts F mid-window, with the fewest k (>= 2) for which MAX <= bmax. Frames that vary
- *    are shown on time, but one frame's refreshes differ in length (e.g. about 1230 and 2160 lines at 30 fps on a
- *    48-165 Hz range), which some panels show as flicker: the even lock is for those.
+ *    and can show the new one anywhere from (k - 1) x MAX + bmin to k x MAX. A frame that comes a little early only
+ *    waits for the window to open, which is shown smoothly, but one a little late misses it: a repeat has begun and
+ *    the frame waits for its bmin, a jump of up to bmin (a stutter). So F sits LFC_WINDOW_AT into the window, with
+ *    the rest of it for frames that come late: MAX = (F - (1 - a) bmin) / (k - 1 + a), a = LFC_WINDOW_AT, with the
+ *    fewest k (>= 2) for which MAX <= bmax (tools/lfc-calc.md: fewer stutters than mid-window, a = 0.5, for frame
+ *    times that vary by 3% or more, and when the frame rate keeps changing). Frames that vary are shown on time, but
+ *    one frame's refreshes differ in length (e.g. 15.0 and 10.0 ms at 40 fps on a 48-120 Hz range), which some panels
+ *    show as flicker: the even lock is for those.
+ *    On a range under 1.8 : 1, k refreshes can be shorter than bmin where k - 1 are longer than bmax (25-26 fps on
+ *    48-60 Hz). Then k - 1 with MAX = bmax, the range's own window, while it still holds F (F <= (k - 1) bmax): LFC
+ *    stays on with the baseline's MAX (lfcd.c: left_ours) instead of the lock at bmin below. Not LFC off there: a
+ *    frame that misses the window reads as a 25% longer frame time without LFC and turns it on and off.
  * Either way, when nothing fits (a narrow range, as 48-75 Hz or 60-120 Hz, with F / 2 below bmin):
  *  - F still inside the range (F <= bmax, LFC's 0.92 margin): no LFC, VRR shows it as it is (0 returned). A lock at
  *    bmin there would turn a frame time VRR follows exactly into one rounded to the shortest refresh;
@@ -21,16 +29,19 @@
 
 #define LFC_LOCK_TOP 0.85  /* a locked refresh is at most this x bmax */
 #define LFC_RETARGET 0.03  /* the range is written again when MAX moves by more than this */
+#define LFC_WINDOW_AT 0.25 /* the window: where F sits in it (0 = where it opens, 1 = where the display repeats) */
 
 /* the range for frame time F: returns MAX (0 = no LFC needed, leave the range as the driver set it), *lo = MIN */
 static inline uint32_t lfc_target(double F, uint32_t bmin, uint32_t bmax, int window, uint32_t *lo)
 {
     double mx;
     if (window) {
+        const double a = LFC_WINDOW_AT;
         int k = 2;
-        mx = (2 * F - bmin) / (2 * k - 1);
-        while (mx > bmax && k < 64) { k++; mx = (2 * F - bmin) / (2 * k - 1); }
+        mx = (F - (1 - a) * bmin) / (k - 1 + a);
+        while (mx > bmax && k < 64) { k++; mx = (F - (1 - a) * bmin) / (k - 1 + a); }
         if (mx > bmax) mx = bmax; /* past 64 refreshes a frame: the longest refresh is the closest */
+        if (mx < bmin && k > 2 && F <= (k - 1) * (double)bmax) mx = bmax; /* k - 1 refreshes at bmax still hold F */
     } else {
         int k = 1;
         while (k < 64 && F / k > LFC_LOCK_TOP * bmax) k++;

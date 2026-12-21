@@ -20,9 +20,11 @@
  *     first refresh seen after a start or a wake is not timed (its start was not seen).
  *   - flip = change of the primary surface address of the animating plane (on 4.51 the game is HUBP1, 3840x2160
  *     source, UI is HUBP0), kept until it stops flipping or another plane leads for 3 s (plane.h); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
- *   - frame time > 0.92 x baseline MAX -> LFC on (target.h): only MAX lowered with F mid-window (default), or with
+ *   - frame time > 0.92 x baseline MAX -> LFC on (target.h): only MAX lowered with F a quarter into the window, the
+ *     rest of it for late frames (default), or with
  *     /data/ps5-vrr-unlock/lfc-even the even lock MIN = MAX = F/k; rewritten when MAX moves > 3%. Where nothing fits
- *     and the frame time is still inside the range, LFC stays off (VRR shows it as it is).
+ *     and the frame time is still inside the range, LFC stays off (VRR shows it as it is); past it on a range under
+ *     1.8 : 1 the window may keep the range's own MAX, a range LFC writes that is the baseline (left_ours).
  *   - frame time < 0.85 x MAX (multiplier would be 1), no flip for 4 x MAX, or nothing needed (target.h) -> baseline
  *     written back (VRR as the driver set it).
  *   - every write only into the display mode LFC armed for, over the range it left there (modeguard.h).
@@ -322,6 +324,9 @@ static int stop_reason(void)
  * the next game, until the registers read something else (0 / 0: none) */
 static uint32_t g_left_lo, g_left_hi;
 static void left_in_place(uint32_t lo, uint32_t hi) { g_left_lo = lo, g_left_hi = hi; }
+/* the same for LFC's range at the end of its use; one that is the baseline itself (target.h keeps the range's own MAX
+ * on narrow ranges) leaves nothing of LFC's there, so it is not marked (it would hold off the next game in this mode) */
+static void left_ours(uint32_t lo, uint32_t hi, uint32_t bmin, uint32_t bmax) { if (lo != bmin || hi != bmax) left_in_place(lo, hi); }
 static int is_left(uint32_t mn, uint32_t mx) { return g_left_hi && mn == g_left_lo && mx == g_left_hi; }
 
 /* one game: runs until the game closes, a stop is asked, or VRR is not active (S_INACTIVE, nothing written) */
@@ -528,7 +533,7 @@ static int session(int app)
                     low_since = 0;
                     if (cur) { /* (cur 0: nothing written yet) */
                         if (set_range_guarded(armed, cur_lo, cur, bmin, bmax)) writes++;
-                        else { fprintf(t, "%s the display mode changed: range left to the system\n", ts()); sync_log(); left_in_place(cur_lo, cur); }
+                        else { fprintf(t, "%s the display mode changed: range left to the system\n", ts()); sync_log(); left_ours(cur_lo, cur, bmin, bmax); }
                     }
                     active = 0;
                     cur = cur_lo = 0;
@@ -537,7 +542,7 @@ static int session(int app)
                         if (set_range_guarded(armed, cur ? cur_lo : bmin, cur ? cur : bmax, lo, p)) { writes++; cur = p; cur_lo = lo; }
                         else {   /* the mode changed or someone wrote the range: hands off (the ownership check takes it from here) */
                             fprintf(t, "%s the display mode changed: LFC off, hands off\n", ts()); sync_log();
-                            if (cur) left_in_place(cur_lo, cur);
+                            if (cur) left_ours(cur_lo, cur, bmin, bmax);
                             active = 0; cur = cur_lo = 0; foreign = 1; fmn = rr(R_MIN) + 1; fmx = rr(R_MAX) + 1; stable_since = now;
                         }
                     }
@@ -580,7 +585,7 @@ static int session(int app)
     /* put the range back only if LFC's range is still there, untouched, in the same mode (modeguard.h): a closing game
        has often changed the mode already, and the old range written into the new mode can stall the display */
     if (!foreign && active && cur && !set_range_guarded(armed, cur_lo, cur, bmin, bmax)) {
-        left_in_place(cur_lo, cur);
+        left_ours(cur_lo, cur, bmin, bmax);
         fprintf(t, "%s range left as the system set it (%u/%u, V_TOTAL %u, was %u)\n", ts(), rr(R_MIN) + 1, rr(R_MAX) + 1,
                 rr(R_VT) + 1, armed.vt);
     }

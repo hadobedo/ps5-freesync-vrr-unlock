@@ -10,6 +10,7 @@
 #  - which plane LFC times flips on (src/lfc/plane.h, tests/hostplane.c).
 #  - when LFC may write the display's range (src/lfc/modeguard.h, tests/hostguard.c).
 #  - unlockfps's fixed 60 Hz setup, which vrr-on refuses (src/lfc/unlockfps.h, tests/hostunlockfps.c).
+#  - the LFC calculations (tools/lfcsim.c, with target.h) still build and run one case.
 # Needs cc, readelf and objdump (binutils).
 #   tests/unit.sh [<elf file>...]
 set -e
@@ -58,4 +59,6 @@ ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostplane" tests/hostplane.c
 "$OUT/hostplane" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostunlockfps" tests/hostunlockfps.c
 "$OUT/hostunlockfps" || fail=1
+${CC:-cc} -O2 -Wall -Wextra -o "$OUT/lfcsim" tools/lfcsim.c -lm
+"$OUT/lfcsim" one 48 120 40 0.03 window || fail=1
 [ "$fail" = 0 ] && echo "PASS" || { echo "FAIL"; exit 1; }
