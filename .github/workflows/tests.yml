@@ -2,7 +2,8 @@
 # Pushing a version tag (v*) also attaches the two .elf files to that tag's GitHub release, creating it if needed.
 # Actions > tests > Run workflow (on main, with a new tag such as v1.3.5) does the same without git: the tests and the
 # build run, then the tag is made on the tested commit and the release goes up with its files in one step. Its title is
-# "FreeSync VRR <tag>"; the optional summary goes above GitHub's list of the pull requests merged since the last release.
+# "FreeSync VRR <tag>"; its notes are the tag's section of CHANGELOG.md ("## v1.3.5") under "What's new:", with the table
+# of the files below it. Without that section no release is made (write it first).
 name: tests
 on:
   push: # branches other than main are checked through their pull request
@@ -12,12 +13,8 @@ on:
   workflow_dispatch: # a release from the browser or the phone
     inputs:
       tag:
-        description: 'New release tag on main, e.g. v1.3.5'
+        description: 'New release tag on main, e.g. v1.3.5 (its notes: the "## v1.3.5" section of CHANGELOG.md)'
         required: true
-        type: string
-      notes:
-        description: 'Summary for the release notes (optional; the list of merged pull requests is added below it)'
-        required: false
         type: string
 concurrency: # a newer push to a pull request cancels its older run
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -65,6 +62,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (CHANGELOG.md, for the notes)
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: payloads
@@ -73,7 +73,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
-          NOTES: ${{ inputs.notes }}
         run: |
           # releases are immutable once published: a new one goes up with its files; a draft made by hand
           # gets these files and is published; a published one is left as it is
@@ -84,17 +83,33 @@ jobs:
               echo "::error::tag '$t' is not like v1.3.5"; exit 1
             fi
           fi
-          # a new release: "FreeSync VRR <tag>", the summary (if one was given) above GitHub's list of merged pull requests
-          new=(--title "FreeSync VRR $t" --generate-notes)
-          if [ -n "$NOTES" ]; then new+=(--notes "$NOTES"); fi
+          # a new release: "FreeSync VRR <tag>", notes from CHANGELOG.md (the "## <tag>" section up to the next "## ")
+          # under "What's new:", then the table of the files. No section: stop before anything is made
+          notes() {
+            local s
+            s=$(awk -v t="$t" '{ sub(/\r$/, "") } $1 == "##" { if (on) exit; on = $2 == t; next } on' CHANGELOG.md | sed '/./,$!d')
+            if [ -z "$s" ]; then
+              echo "::error::CHANGELOG.md has no '## $t' section: write the release notes there, then run this again"; exit 1
+            fi
+            { printf "What's new:\n%s\n\n" "$s"; cat; } > "$RUNNER_TEMP/notes.md" <<'EOF'
+          | Asset | What it does |
+          | --- | --- |
+          | `vrr-on.elf` | Turns VRR on until reboot, with LFC. |
+          | `vrr-probe.elf` | Read-only: checks your firmware and writes `/data/vrr-probe.txt` for an issue. |
+          | `SHA256SUMS` | Checksums. |
+          EOF
+          }
+          new=(--title "FreeSync VRR $t" --notes-file "$RUNNER_TEMP/notes.md")
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             if ! gh api "repos/$GH_REPO/git/ref/tags/$t" > /dev/null 2>&1; then
               # a new tag: made on the commit just tested and built, together with the release and its files
+              notes
               gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --target "$GITHUB_SHA" "${new[@]}"
               exit 0
             fi
           fi
           if ! gh release view "$t" > /dev/null 2>&1; then
+            notes
             gh release create "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --verify-tag "${new[@]}"
           elif [ "$(gh release view "$t" --json isDraft -q .isDraft)" = true ]; then
             gh release upload "$t" vrr-on.elf vrr-probe.elf SHA256SUMS --clobber
