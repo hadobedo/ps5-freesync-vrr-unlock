@@ -6,6 +6,7 @@
 #    that every instruction start matches objdump's. Without arguments it checks the test's own build of the finders
 #    and /bin/sh; data embedded in .text (hand-written assembly, crypto tables) makes other files differ for that reason.
 #  - when LFC polls slowly (src/lfc/idle.h, tests/hostidle.c);
+#  - the popup with the range a game gets (src/lfc/gamepopup.h, tests/hostpopup.c);
 #  - the range LFC writes while it is on (src/lfc/target.h, tests/hosttarget.c);
 #  - which plane LFC times flips on (src/lfc/plane.h, tests/hostplane.c).
 #  - when LFC may write the display's range (src/lfc/modeguard.h, tests/hostguard.c).
@@ -51,6 +52,8 @@ done
 echo
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostidle" tests/hostidle.c
 "$OUT/hostidle" || fail=1
+${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostpopup" tests/hostpopup.c
+"$OUT/hostpopup" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostguard" tests/hostguard.c
 "$OUT/hostguard" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hosttarget" tests/hosttarget.c
