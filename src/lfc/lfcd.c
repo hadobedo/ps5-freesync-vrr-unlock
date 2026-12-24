@@ -57,6 +57,7 @@
 #include <ps5/kernel.h>
 #include "idle.h"
 #include "plane.h"
+#include "resend.h"
 #include "modeguard.h"
 #include "unlockfps.h"
 #include "target.h"
@@ -221,6 +222,10 @@ int lfc_toggle_running(void)
     const int opid = read_pid();
     if (opid <= 0 || opid == getpid() || stat(LOGFILE, &st) || time(NULL) - st.st_mtime >= 7)
         return 0;
+    if (!stat(PIDFILE, &st) && lfc_resend_ignored((long)(time(NULL) - st.st_mtime))) { /* (written once, at its start) */
+        note("VRR is already running.\nSent twice: nothing changed. To turn LFC off or on, send it again in a minute.");
+        return 1;
+    }
     FILE *sf = fopen(TOGGLEFILE, "w");
     if (sf) fclose(sf);
     return 1;
