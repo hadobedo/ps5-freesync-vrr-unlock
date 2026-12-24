@@ -22,7 +22,8 @@
  *     source, UI is HUBP0), kept until it stops flipping or another plane leads for 3 s (plane.h); frame time = smoothed average of flip intervals (~20 frames, hitches ignored), in lines.
  *   - frame time > 0.92 x baseline MAX -> LFC on (target.h): only MAX lowered with F a quarter into the window, the
  *     rest of it for late frames (default), or with
- *     /data/ps5-vrr-unlock/lfc-even the even lock MIN = MAX = F/k; rewritten when MAX moves > 3%. Where nothing fits
+ *     /data/ps5-vrr-unlock/lfc-even the even lock MIN = MAX = F/k (looked for every second, so it can be tried in a
+ *     running game); rewritten when MAX moves > 3%. Where nothing fits
  *     and the frame time is still inside the range, LFC stays off (VRR shows it as it is); past it on a range under
  *     1.8 : 1 the window may keep the range's own MAX, a range LFC writes that is the baseline (left_ours).
  *   - frame time < 0.85 x MAX (multiplier would be 1), no flip for 4 x MAX, or nothing needed (target.h) -> baseline
@@ -39,7 +40,8 @@
  *   - SIGTERM -> baseline restored, exit (SIGKILL cannot be caught).
  * Part of vrr-on.elf: after VRR is turned on the payload stays resident (lfc_start + lfc_run; the display watch runs in
  * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
- * /data/vrr-lfc-toggle (lfc_toggle_running): the resident one turns LFC off (VRR range restored) or back on. */
+ * /data/vrr-lfc-toggle (lfc_toggle_running): the resident one turns LFC off (VRR range restored) or back on, and
+ * remembers it over a reboot in /data/ps5-vrr-unlock/lfc-off. Making or deleting that file does the same. */
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -81,6 +83,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define AMASK 0x000FFFFFFFFFF000UL
 #define TOGGLEFILE "/data/vrr-lfc-toggle"
 #define LFC_NATIVE "/data/ps5-vrr-unlock/lfc-native"
+#define LFC_OFF "/data/ps5-vrr-unlock/lfc-off"   /* LFC stays off (the display watch goes on) */
 #define LFC_EVEN "/data/ps5-vrr-unlock/lfc-even" /* the even lock instead of the window (target.h) */
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
@@ -226,6 +229,11 @@ int lfc_toggle_running(void)
     return 1;
 }
 
+/* LFC on or off now, and whether LFC_OFF was there when last looked at (only a change of the file counts, so a console
+ * that cannot write it can still turn LFC off until the reboot) */
+static int g_on = 1, g_off_file;
+int lfc_is_on(void) { return g_on; }
+
 int lfc_start(void)
 {
     (void)rename(LOGFILE, PREVLOG);
@@ -244,11 +252,14 @@ int lfc_start(void)
         fprintf(t, LFC_NATIVE " exists: Sony's LFC is used, this one does not run\n");
         fclose(t); t = NULL; (void)unlink(PIDFILE); return 1;
     }
+    g_off_file = !access(LFC_OFF, F_OK);
+    g_on = !g_off_file;
+    if (!g_on) fprintf(t, LFC_OFF " exists: LFC starts off\n");
     fflush(t);
     return 0;
 }
 
-enum { S_CLOSED, S_TOGGLE, S_TAKEOVER, S_INACTIVE, S_FG, S_TERM };
+enum { S_CLOSED, S_TOGGLE, S_SWITCH, S_TAKEOVER, S_INACTIVE, S_FG, S_TERM };
 
 /* set by SIGTERM: the loops end and give the display its range back, instead of dying with the refresh locked */
 static volatile sig_atomic_t g_term;
@@ -310,11 +321,38 @@ static const char *fg_why_text(void)
 static int (*g_tick)(void);
 static void tick(void) { if (g_tick && !g_tick()) g_tick = NULL; }
 
-/* toggle asked (vrr-on.elf sent again) / another instance, checked about once a second */
+/* LFC on <-> off: vrr-on.elf sent again (S_TOGGLE: remembered in LFC_OFF), or LFC_OFF made or deleted (S_SWITCH) */
+static void lfc_turn(int why)
+{
+    g_on = !g_on;
+    if (why == S_TOGGLE) {
+        if (g_on) (void)unlink(LFC_OFF);
+        else {
+            (void)mkdir("/data/ps5-vrr-unlock", 0755);
+            FILE *f = fopen(LFC_OFF, "w");
+            if (f) fclose(f);
+        }
+        g_off_file = !access(LFC_OFF, F_OK);
+    }
+    const int kept = g_off_file == !g_on; /* 0: the file could not be written, a reboot forgets it */
+    fprintf(t, "%s LFC turned %s (%s%s)\n", ts(), g_on ? "on" : "off", why == S_TOGGLE ? "vrr-on.elf sent again" : LFC_OFF,
+            kept ? "" : ", not remembered: " LFC_OFF " not written");
+    sync_log();
+    note(g_on   ? "LFC on."
+         : kept ? "LFC off, also after a reboot.\nVRR stays on. Send again to turn LFC back on."
+                : "LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
+}
+
+/* toggle asked (vrr-on.elf sent again, or LFC_OFF changed) / another instance, checked about once a second */
 static int stop_reason(void)
 {
     if (g_term) return S_TERM;
     if (!access(TOGGLEFILE, F_OK)) { (void)unlink(TOGGLEFILE); return S_TOGGLE; }
+    const int off = !access(LFC_OFF, F_OK);
+    if (off != g_off_file) {
+        g_off_file = off;
+        if (off == g_on) return S_SWITCH;
+    }
     if (read_pid() != getpid()) return S_TAKEOVER;
     return -1;
 }
@@ -355,7 +393,8 @@ static int session(int app)
     }
     if (state) return state;
     lfc_active(1);
-    const int window = access(LFC_EVEN, F_OK) != 0; /* target.h: the window, or the even lock with LFC_EVEN */
+    int window = access(LFC_EVEN, F_OK) != 0; /* target.h: the window, or the even lock with LFC_EVEN */
+    int restyle = 0;                          /* LFC_EVEN changed: write the other style's range */
 
     double tpl = 0;                         /* TSC ticks per line */
     uint64_t fl[6] = {0};                   /* last flip TSCs */
@@ -538,8 +577,8 @@ static int session(int app)
                     active = 0;
                     cur = cur_lo = 0;
                 } else if (active && F > 0) {
-                    if (lfc_retarget(p, cur)) {
-                        if (set_range_guarded(armed, cur ? cur_lo : bmin, cur ? cur : bmax, lo, p)) { writes++; cur = p; cur_lo = lo; }
+                    if (restyle || lfc_retarget(p, cur)) {
+                        if (set_range_guarded(armed, cur ? cur_lo : bmin, cur ? cur : bmax, lo, p)) { writes++; cur = p; cur_lo = lo; restyle = 0; }
                         else {   /* the mode changed or someone wrote the range: hands off (the ownership check takes it from here) */
                             fprintf(t, "%s the display mode changed: LFC off, hands off\n", ts()); sync_log();
                             if (cur) left_ours(cur_lo, cur, bmin, bmax);
@@ -559,6 +598,12 @@ static int session(int app)
             tick();
             const int sr = stop_reason();
             if (sr >= 0) { rc = sr; break; }
+            if ((access(LFC_EVEN, F_OK) != 0) != window) {
+                window = !window;
+                restyle = 1;
+                fprintf(t, "%s LFC style: %s\n", ts(), window ? "window" : "even");
+                fflush(t);
+            }
             if (fg_hold()) { rc = S_FG; break; }
             (void)utimes(LFC_ACTIVE, NULL);
         }
@@ -591,7 +636,7 @@ static int session(int app)
     }
     lfc_active(0); /* after the range is back */
     if (t) {
-        fprintf(t, "%s %s, registers %u/%u\n", ts(), rc == S_TOGGLE ? "LFC turned off" : rc == S_TAKEOVER ? "another instance took over"
+        fprintf(t, "%s %s, registers %u/%u\n", ts(), rc == S_TOGGLE || rc == S_SWITCH ? "LFC goes off" : rc == S_TAKEOVER ? "another instance took over"
                     : rc == S_TERM ? "stopped by SIGTERM"
                     : rc == S_FG ? fg_why_text() : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
@@ -602,7 +647,7 @@ static int session(int app)
 
 void lfc_run(int (*every_second)(void))
 {
-    int rc = S_TAKEOVER, fg_logged = 0, on = 1;
+    int rc = S_TAKEOVER, fg_logged = 0;
     g_tick = every_second;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -612,17 +657,14 @@ void lfc_run(int (*every_second)(void))
     (void)sigaction(SIGTERM, &sa, NULL);
     for (;;) {
         const int sr = stop_reason();
-        if (sr == S_TOGGLE) {
-            on = !on;
-            fprintf(t, "LFC turned %s\n", on ? "on" : "off");
-            fflush(t);
-            note(on ? "LFC on." : "LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
+        if (sr == S_TOGGLE || sr == S_SWITCH) {
+            lfc_turn(sr);
         } else if (sr >= 0) {
             rc = sr;
             break;
         }
         static int last_app;
-        const int app = on ? sceSystemServiceGetAppIdOfRunningBigApp() : 0;
+        const int app = g_on ? sceSystemServiceGetAppIdOfRunningBigApp() : 0;
         if (app != last_app) {
             last_app = app;
             g_game_t0 = app > 0 && app != -1 ? time(NULL) : 0;
@@ -636,11 +678,7 @@ void lfc_run(int (*every_second)(void))
         if (app > 0 && app != -1) {
             rc = session(app);
             if (rc == S_TAKEOVER || rc == S_TERM || !t) break;
-            if (rc == S_TOGGLE) {
-                on = 0;
-                fprintf(t, "LFC turned off\n");
-                note("LFC off.\nVRR stays on until reboot. Send again to turn LFC back on.");
-            }
+            if (rc == S_TOGGLE || rc == S_SWITCH) lfc_turn(rc);
             if (rc == S_FG && fg_logged != g_fg_why) {
                 if (g_fg_why == 2) fprintf(t, "%s FGNG starting with the game: LFC stands down (up to %d s, until frame generation runs)\n", ts(), FGNG_START_HOLD_S);
                 else fprintf(t, "%s FGNG measures the display: LFC stands down until it is done\n", ts());
