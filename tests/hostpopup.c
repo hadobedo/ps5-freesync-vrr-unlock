@@ -1,0 +1,49 @@
+/* host test for src/lfc/gamepopup.h: when a game's VRR range is measured, and what the popup says */
+#include <stdio.h>
+#include <string.h>
+#include "../src/lfc/gamepopup.h"
+
+static int fails;
+#define CHECK(c, m) do { if (!(c)) { printf("FAIL: %s\n", m); fails++; } else printf("ok: %s\n", m); } while (0)
+
+/* looks until it is due (0: not within 60) */
+static int due_after(game_popup_t *p, long game, lfc_mode_t m, int off)
+{
+    for (int i = 1; i <= 60; i++) if (game_popup_due(p, game, m, off)) return i;
+    return 0;
+}
+
+int main(void)
+{
+    const lfc_mode_t m60 = {2200, 1125, 0x113}, m120 = {2200, 1130, 0x113}, off = {2200, 1125, 0};
+    const double L = 1 / (119.88 * 1125), L60 = 1 / (59.94 * 1125); /* seconds a line */
+    game_popup_t p;
+    char b[512];
+    memset(&p, 0, sizeof p);
+    CHECK(due_after(&p, 100, m60, 0) == POPUP_ON_S, "a mode with VRR: measured once it has held 10 s");
+    CHECK(!due_after(&p, 100, m60, 0), "... and only once");
+    CHECK(game_popup_range(&p, 1125, 1406, L60, b, sizeof b) && !strncmp(b, "VRR in this game: 48-60 Hz.\n", 28) && strstr(b, "60 Hz output"),
+          "60 Hz output: 48-60 Hz, and what to do about it");
+    CHECK(due_after(&p, 100, m120, 0) == POPUP_ON_S, "the game goes to 120 Hz: measured again");
+    CHECK(game_popup_range(&p, 1125, 2815, L, b, sizeof b) && !strcmp(b, "VRR in this game: 48-120 Hz."), "48-120 Hz (13.60's 1125/2815 lines)");
+    CHECK(due_after(&p, 100, m60, 0) == POPUP_ON_S && due_after(&p, 100, m120, 0) == POPUP_ON_S &&
+          !game_popup_range(&p, 1125, 2815, L * 1.005, b, sizeof b), "the same range again, measured 0.5% off: no popup");
+    CHECK(!due_after(&p, 100, off, 1), "VRR off later in a game that had it (a loading screen, a video): nothing said");
+    CHECK(game_popup_range(&p, 1125, 1406, L60, b, sizeof b) && p.shown == POPUP_MAX && !due_after(&p, 100, m60, 0), "three popups in a game at most");
+
+    CHECK(due_after(&p, 200, off, 1) == POPUP_OFF_S, "the next game, without VRR: said after 20 s");
+    game_popup_off(&p, 59.9, 1, b, sizeof b);
+    CHECK(strstr(b, "not active in this game (60 Hz output).\nTurn on 120 Hz") && strstr(b, "then restart") && strstr(b, "Automatic"), "... with 60 Hz output and the VRR setting named");
+    CHECK(!due_after(&p, 200, off, 1), "... once");
+    game_popup_off(&p, 119.9, 0, b, sizeof b);
+    CHECK(!strcmp(b, "VRR is not active in this game.\nRestart the game."), "120 Hz output, firmware without a VRR setting: no more than that");
+
+    int due = 0;
+    for (int i = 0; i < 60; i++) due |= game_popup_due(&p, 300, m60, i % 15 == 0);
+    CHECK(due && p.off == 0, "VRR reads off for a second now and then (13.60 between two frames): never called not active");
+    memset(&p, 0, sizeof p);
+    CHECK(!game_popup_range(&p, 1125, 1125, L, b, sizeof b) && !game_popup_range(&p, 0, 2250, L, b, sizeof b) &&
+          !game_popup_range(&p, 1125, 2250, 0, b, sizeof b) && !p.shown, "no range or no measurement: no popup");
+    printf(fails ? "FAIL\n" : "PASS\n");
+    return fails != 0;
+}
