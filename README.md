@@ -74,6 +74,9 @@ The release has two files:
 | ...if VRR is not active, restart the game once. | Firmware 4.51 only: a game may get VRR from its second launch |
 | VRR: this display reports no FreeSync or HDMI 2.1 VRR. | Turn FreeSync on in the monitor's own menu (or try another HDMI input), then send again |
 | VRR: this display has HDMI 2.1 VRR (+ LFC). | Your TV doesn't need this: use the PS5's own VRR setting. LFC still runs |
+| VRR in this game: 48-120 Hz. | The range this game really gets, shown about 10 s after its display mode settles. Nothing to do |
+| VRR in this game: 48-60 Hz. That is 60 Hz output... | It works, but the range is narrow. See [Getting the best range](#getting-the-best-range) |
+| VRR is not active in this game... | Do what the popup says. A monitor whose range starts at 60 Hz has no VRR at 60 Hz output |
 | VRR: this firmware is not supported yet. | Nothing was changed. Send `vrr-probe.elf` and [report it](#reporting-a-problem) |
 | VRR: could not apply. Nothing changed. | Look at `/data/ps5-vrr-unlock.txt` and [report it](#reporting-a-problem) |
 | VRR: could not apply. Part was changed: reboot before trying again. | Reboot first, then [report it](#reporting-a-problem) |
@@ -82,7 +85,8 @@ The release has two files:
 | LFC on. | LFC is back on |
 
 On 4.51 and 13.60, switching monitor, input or cable shows the new range in a popup, for example
-"VRR on (FreeSync 48-144 Hz).". You can turn the popups off ([Options](#options)).
+"VRR on (FreeSync 48-144 Hz).". You can turn the popups off ([Options](#options)). The popup with
+a game's range comes on every firmware while LFC is on, and `nowatch` hides it at once.
 
 ## Getting the best range
 
