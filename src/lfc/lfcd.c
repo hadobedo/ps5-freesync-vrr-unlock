@@ -60,6 +60,7 @@
 #include "modeguard.h"
 #include "unlockfps.h"
 #include "target.h"
+#include "../version.h"
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
@@ -236,7 +237,7 @@ int lfc_start(void)
     FILE *pf = fopen(PIDFILE, "w");
     if (pf) { fprintf(pf, "%d\n", getpid()); fclose(pf); }
     hz = (double)sceKernelGetTscFrequency();
-    fprintf(t, "LFC daemon fw %#x tsc %.0f\n", kernel_get_fw_version(), hz);
+    fprintf(t, "LFC daemon " VRR_VERSION " fw %#x tsc %.0f\n", kernel_get_fw_version(), hz);
     if (!find_regs(t)) { fclose(t); t = NULL; (void)unlink(PIDFILE); return -1; }
     /* our LFC runs on every firmware; LFC_NATIVE hands it to Sony's own where the firmware has one (only then is the
      * kernel scanned) */
