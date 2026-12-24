@@ -674,7 +674,7 @@ int main(void)
     const int kflag_ok = !(pf && pf->kflag) || !set_kflag(pf->kflag, 7);
 
     /* a game that is already running keeps the video mode it opened with: it needs a restart to get VRR */
-    char what[128] = "", name[48] = "";
+    char what[64] = "", name[48] = "";
     if (!pf)
         snprintf(what, sizeof what, " (untested firmware)");
     else {
