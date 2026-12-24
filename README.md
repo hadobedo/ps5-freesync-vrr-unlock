@@ -108,7 +108,7 @@ example, every frame is shown on 2 refreshes, and at 25 fps on 3.
   rate is back up. Between games it does nothing.
 - **Turn it off or on:** send `vrr-on.elf` again while it's running. VRR stays on either way.
 - **When the console manages the range itself** (13.60 does in some games, for example GTA 6), LFC steps aside on its
-  own and takes over again once the range has been left alone for 2 seconds. You don't need to do anything.
+  own and takes over again once the range has been left alone for 2 to 3 seconds. You don't need to do anything.
 
 ### LFC styles: Window and Even
 
