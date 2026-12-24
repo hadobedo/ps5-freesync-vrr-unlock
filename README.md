@@ -78,8 +78,9 @@ The release has two files:
 | VRR: could not apply. Nothing changed. | Look at `/data/ps5-vrr-unlock.txt` and [report it](#reporting-a-problem) |
 | VRR: could not apply. Part was changed: reboot before trying again. | Reboot first, then [report it](#reporting-a-problem) |
 | VRR: not turned on. unlockfps is set to 60 Hz... | See [GTA VI Unlock FPS](#gta-vi-unlock-fps) |
-| LFC off. VRR stays on until reboot. | You sent `vrr-on.elf` again. Send it once more to turn LFC back on |
+| LFC off, also after a reboot. | You sent `vrr-on.elf` again (or made the `lfc-off` switch). VRR stays on. Send it once more to turn LFC back on |
 | LFC on. | LFC is back on |
+| VRR on (...), LFC off. | LFC was turned off earlier and that is remembered. Send `vrr-on.elf` again to turn it back on |
 
 On 4.51 and 13.60, switching monitor, input or cable shows the new range in a popup, for example
 "VRR on (FreeSync 48-144 Hz).". You can turn the popups off ([Options](#options)).
@@ -106,7 +107,8 @@ example, every frame is shown on 2 refreshes, and at 25 fps on 3.
 
 - **LFC is on by default.** It switches itself on just above the bottom of your range and off again once the frame
   rate is back up. Between games it does nothing.
-- **Turn it off or on:** send `vrr-on.elf` again while it's running. VRR stays on either way.
+- **Turn it off or on:** send `vrr-on.elf` again while it's running. VRR stays on either way, and the console remembers
+  your choice after a reboot.
 - **When the console manages the range itself** (13.60 does in some games, for example GTA 6), LFC steps aside on its
   own and takes over again once the range has been left alone for 2 seconds. You don't need to do anything.
 
@@ -117,8 +119,8 @@ example, every frame is shown on 2 refreshes, and at 25 fps on 3.
 | **Window** (default) | Frames show as soon as they are ready. Lowest delay, and it copes best when the frame rate wobbles | Almost always |
 | **Even** | Every repeated refresh has exactly the same length | Your monitor flickers in dark scenes at low fps with Window |
 
-To use Even, create the `lfc-even` switch ([Options](#options)). It takes effect the next time you start a game. Delete
-it to go back to Window.
+To use Even, create the `lfc-even` switch ([Options](#options)). It takes effect within a second, also in a
+running game, so you can compare the two. Delete it to go back to Window.
 
 ## Options
 
@@ -127,9 +129,10 @@ file manager. Their content doesn't matter, only the name. Create the folder too
 
 | Name | What it does | When it takes effect |
 | --- | --- | --- |
-| `lfc-even` | LFC style **Even** instead of Window | Next game start |
+| `lfc-even` | LFC style **Even** instead of Window | At once, also in a running game |
+| `lfc-off` | LFC off, VRR stays on. Sending `vrr-on.elf` again makes or deletes this for you | At once |
 | `lfc-native` | Uses Sony's own LFC instead of this one, on firmware that has one (13.60 does). On firmware without it, this LFC runs anyway | Next boot (send `vrr-on.elf` after rebooting) |
-| `nowatch` | No popup when you switch monitor, input or cable | Next boot |
+| `nowatch` | No popup when you switch monitor, input or cable | At once |
 
 Delete the file to undo it.
 
