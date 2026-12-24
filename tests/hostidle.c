@@ -20,6 +20,19 @@ int main(void)
     CHECK(lfc_idle_wake(1000, bmin, bmax, bmin, bmax), "display refreshing by itself at the floor: wake");
     CHECK(lfc_idle_wake(400, bmin, bmax, bmin, 900), "range changed by someone else: wake");
     CHECK(LFC_IDLE_WAKE < 0.92 && LFC_IDLE_WAKE > LFC_IDLE_ENTER, "wakes before LFC's 0.92 step-in, above the calm line");
+
+    /* hands off: the writer that keeps at it */
+    lfc_busy_t b = {0, 0};
+    CHECK(!lfc_busy_step(&b, 1, 0) && !b.slow, "hands off begins: full rate");
+    CHECK(!lfc_busy_step(&b, 1, 0) && !b.slow, "VRR off and on (two changes): full rate");
+    CHECK(!lfc_busy_step(&b, 0, 1.9) && !b.slow && !b.changes, "held 1.9 s without ever slowing: the 2 s go on, the count starts again");
+    for (int i = 1; i < LFC_BUSY_CHANGES; i++) (void)lfc_busy_step(&b, 1, 0);
+    CHECK(!b.slow, "one change short: still full rate");
+    CHECK(!lfc_busy_step(&b, 1, 0) && b.slow, "changed 20 times in a row: slow poll");
+    CHECK(!lfc_busy_step(&b, 0, 0.4) && b.slow, "the same for 0.4 s (readings can fall together): still slow");
+    CHECK(lfc_busy_step(&b, 0, 0.5) && !b.slow, "the same for 0.5 s: full rate, and the 2 s start now");
+    CHECK(!lfc_busy_step(&b, 0, 0.1) && !b.slow, "at full rate: the hold is not started again");
+    CHECK(!lfc_busy_step(&b, 1, 0) && !b.slow, "one more change: full rate, 20 are needed again");
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails != 0;
 }
