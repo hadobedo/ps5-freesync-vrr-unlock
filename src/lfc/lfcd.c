@@ -33,6 +33,8 @@
  *   - FGNG (ps5-fgng): stands down (baseline restored) while it measures the display (looked for every 100 ms) and,
  *     its loader running, for the start of each game; during frame generation LFC locks only once the low frame time
  *     has lasted 3 s (fghold.h).
+ *   - once a game's display mode has held for 10 s, the refresh is timed for 24 refreshes (about 0.2-0.5 s, reads only)
+ *     and a popup says which range the game got, or that VRR is not active in it (gamepopup.h).
  *   - every LFC on / off / held and plane change is logged with the console's time of day.
  *   - game (big app) closes (seen within 0.1 s) -> baseline restored, waits for the next game. Status every 5 s in
  *     /data/vrr-lfcd.txt, the boot before's in /data/vrr-lfcd-prev.txt.
@@ -59,6 +61,7 @@
 #include "plane.h"
 #include "modeguard.h"
 #include "unlockfps.h"
+#include "gamepopup.h"
 #include "target.h"
 uint64_t sceKernelGetTscFrequency(void);
 uint64_t sceKernelReadTsc(void);
@@ -85,6 +88,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 #define PREVLOG "/data/vrr-lfcd-prev.txt" /* the boot before's log (a crash's last lines) */
+#define NOWATCH "/data/ps5-vrr-unlock/nowatch" /* no range popups (vrr.c), these included */
 #define LFC_ACTIVE "/data/ps5-vrr-unlock/lfc-active" /* there while LFC is armed for a game (fghold.h) */
 #define LFC_OTHER_PLANES 4 /* the planes other than the game's: read every this many passes */
 #define LFC_RANGE_EVERY 8  /* MIN / MAX: read every this many passes (and before every write) */
@@ -329,6 +333,58 @@ static void left_in_place(uint32_t lo, uint32_t hi) { g_left_lo = lo, g_left_hi 
 static void left_ours(uint32_t lo, uint32_t hi, uint32_t bmin, uint32_t bmax) { if (lo != bmin || hi != bmax) left_in_place(lo, hi); }
 static int is_left(uint32_t mn, uint32_t mx) { return g_left_hi && mn == g_left_lo && mx == g_left_hi; }
 
+/* the game's popup (gamepopup.h), one look a second; every result is in the log, the popup too unless NOWATCH is there */
+static game_popup_t g_popup;
+static void popup_show(const char *m)
+{
+    const int quiet = !access(NOWATCH, F_OK);
+    fprintf(t, "%s popup%s: ", ts(), quiet ? " (not shown, " NOWATCH ")" : "");
+    for (const char *c = m; *c; c++) fputc(*c == '\n' ? ' ' : *c, t);
+    fputc('\n', t);
+    fflush(t);
+    if (!quiet) note(m);
+}
+/* VRR on in this mode (bmin / bmax: the range LFC started from; seen_lo / seen_hi: the shortest MIN and longest MAX read
+ * in the last seconds hands off, none: 0 for MAX). 1 = the refresh was timed, which takes a while: what
+ * the caller timed before is stale */
+static int popup_on(long game, lfc_mode_t armed, uint32_t bmin, uint32_t bmax, uint32_t seen_lo, uint32_t seen_hi)
+{
+    const lfc_mode_t m = mode_now();
+    if (!game_popup_due(&g_popup, game, m, 0)) return 0;
+    /* the widest range seen: LFC's own is inside bmin / bmax, and 13.60 moves MAX every frame */
+    const int same = lfc_same_mode(armed, m);
+    uint32_t lo = same ? bmin : ~0u, hi = same ? bmax : 0, last = rr(R_FRAME);
+    if (sane(seen_lo, seen_hi)) { if (seen_lo < lo) lo = seen_lo; if (seen_hi > hi) hi = seen_hi; }
+    uint64_t t0 = sceKernelReadTsc(), at = t0, ticks = 0, lines = 0;
+    for (int n = 0, timed = 0; n < 24 && at - t0 < (uint64_t)hz;) {
+        usleep(500);
+        const uint32_t fr = rr(R_FRAME), mn = rr(R_MIN) + 1, mx = rr(R_MAX) + 1;
+        const uint64_t now = sceKernelReadTsc();
+        if (sane(mn, mx)) { if (mn < lo) lo = mn; if (mx > hi) hi = mx; }
+        if (fr == last) { if (now - t0 >= (uint64_t)hz) break; continue; }
+        if (timed && fr == last + 1) { lines += rr(R_LAST) >> 16; ticks += now - at; n++; }
+        last = fr, at = now, timed = 1;
+    }
+    char b[256];
+    if (lines && lfc_same_mode(m, mode_now()) && game_popup_range(&g_popup, lo, hi, (double)ticks / lines / hz, b, sizeof b)) popup_show(b);
+    return 1;
+}
+/* VRR not active in this mode */
+static void popup_off(long game, lfc_mode_t m)
+{
+    static uint32_t frame;
+    static uint64_t at;
+    const int due = game_popup_due(&g_popup, game, m, 1);
+    const uint32_t fr = rr(R_FRAME);
+    const uint64_t now = sceKernelReadTsc();
+    if (g_popup.held == 1) frame = fr, at = now; /* the refreshes since the first look are the refresh rate */
+    if (!due) return;
+    char b[384];
+    game_popup_off(&g_popup, now > at ? (double)(fr - frame) * hz / (double)(now - at) : 0,
+                   (kernel_get_fw_version() >> 16) >= 0x0502, b, sizeof b);
+    popup_show(b);
+}
+
 /* one game: runs until the game closes, a stop is asked, or VRR is not active (S_INACTIVE, nothing written) */
 static int session(int app)
 {
@@ -341,6 +397,7 @@ static int session(int app)
     const int inactive = ht < 200 || vt < 200 || !sane(bmin, bmax) || bmin >= bmax || (ctl & 3) != 3 || is_left(bmin, bmax);
     const int state = inactive ? S_INACTIVE : fg_hold() ? S_FG : 0;
     lfc_mode_t armed = {ht, vt, ctl};
+    const long game_id = (long)g_game_t0 << 16 ^ app; /* this launch of this game (gamepopup.h) */
     /* Preserve the last sampled mode even if the game never gets past the startup hold. */
     if (!state || app != logged_app || state != logged_state ||
         ht != logged_mode.ht || vt != logged_mode.vt || ctl != logged_mode.ctl) {
@@ -353,6 +410,7 @@ static int session(int app)
         logged_state = state;
         logged_mode = armed;
     }
+    if (inactive && !is_left(bmin, bmax)) popup_off(game_id, armed);
     if (state) return state;
     lfc_active(1);
     const int window = access(LFC_EVEN, F_OK) != 0; /* target.h: the window, or the even lock with LFC_EVEN */
@@ -561,6 +619,16 @@ static int session(int app)
             if (sr >= 0) { rc = sr; break; }
             if (fg_hold()) { rc = S_FG; break; }
             (void)utimes(LFC_ACTIVE, NULL);
+            /* a game that went to a mode without VRR after LFC armed (hands off, MIN = MAX for 5 s: 13.60 also writes that
+               for a frame now and then) has none either */
+            const lfc_mode_t look = mode_now();
+            if ((look.ctl & 3) != 3 || (foreign && fmn >= fmx && now - stable_since > (uint64_t)(5 * hz)))
+                popup_off(game_id, look);
+            else if (popup_on(game_id, armed, bmin, bmax, fs_mn_lo, fs_mx_hi)) { /* the flips meanwhile were not seen: the history starts again */
+                nfl = 0;
+                for (int n = 0; n < NHUBP; n++) surf[n] = rr(R_SURF(n));
+                last_frame = rr(R_FRAME); last_frame_tsc = sceKernelReadTsc(); timed = 0;
+            }
         }
         if (now >= next_status) {
             next_status = now + (uint64_t)(5 * hz);
