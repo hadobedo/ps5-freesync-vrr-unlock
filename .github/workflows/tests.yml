@@ -43,10 +43,17 @@ jobs:
       - name: Build (fails on any compiler warning)
         env:
           LLVM_CONFIG: /usr/bin/llvm-config-18 # the SDK otherwise takes the newest LLVM on the runner image
+          # the version in the popup and the logs: a release's tag, else the commit (a pull request's own, not the merge)
+          RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          export VRR_VERSION="${RELEASE_TAG:-build-${HEAD_SHA:0:7}}"
           PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk" ./build.sh > build.log 2>&1 || { cat build.log; exit 1; }
           cat build.log
           if grep -q 'warning:' build.log; then echo "::error::compiler warnings (see above)"; exit 1; fi
+          for f in out/vrr-on.elf out/vrr-probe.elf; do
+            grep -qaF "$VRR_VERSION" "$f" || { echo "::error::$f does not carry the version $VRR_VERSION"; exit 1; }
+          done
           (cd out && sha256sum vrr-on.elf vrr-probe.elf > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
