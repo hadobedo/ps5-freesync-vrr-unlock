@@ -217,7 +217,7 @@ Host tests: `tests/unit.sh`, or `tests/run.sh <folder>...` with `vrr-probe` copi
 
 ## Credits
 
-LFC idea from HSgod's [ViceTuner](https://github.com/HSgod/ps5-fpsunlocker-gta6). Original by [hadobedo](https://github.com/hadobedo/ps5-freesync-vrr-unlock).
+LFC idea from HSgod's [ViceTuner](https://github.com/HSgod/ps5-fpsunlocker-gta6). Original by [hadobedo](https://github.com/hadobedo/ps5-freesync-vrr-unlock). FreeSync idea and ongoing development: [ziernaht](https://github.com/ziernaht).
 
 ## License
 
