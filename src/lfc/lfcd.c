@@ -15,7 +15,8 @@
  * Loop (~1.5 kHz; 50 Hz while the frame time is well inside the range, see idle.h). Each register read is a kernel
  * copy (several system calls), so a pass reads only the frame counter and the game plane's surface; the other planes
  * every LFC_OTHER_PLANES passes, the range every LFC_RANGE_EVERY passes and again just before any write. Hands off
- * (below) a pass reads the range alone, at the same rate (13.60 rewrites it every frame for as long as a game runs):
+ * (below) a pass reads the range alone, and 50 times a second while someone keeps rewriting it (13.60 does, every frame
+ * for as long as a game runs; idle.h):
  *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97); the
  *     first refresh seen after a start or a wake is not timed (its start was not seen).
  *   - flip = change of the primary surface address of the animating plane (on 4.51 the game is HUBP1, 3840x2160
@@ -366,6 +367,7 @@ static int session(int app)
     uint64_t next_pick = sceKernelReadTsc() + (uint64_t)hz, next_check = next_pick, next_fast = next_pick;
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
+    lfc_busy_t busy = {0, 0}; /* hands off: someone keeps rewriting the range (idle.h) */
     /* hands off, per status line: how often the range changed, and the MIN / MAX seen */
     unsigned fchg = 0;
     uint32_t fs_mn_lo = ~0u, fs_mn_hi = 0, fs_mx_lo = ~0u, fs_mx_hi = 0;
@@ -446,7 +448,10 @@ static int session(int app)
                 if (mn > fs_mn_hi) fs_mn_hi = mn;
                 if (mx < fs_mx_lo) fs_mx_lo = mx;
                 if (mx > fs_mx_hi) fs_mx_hi = mx;
-                if (!foreign || mn != fmn || mx != fmx) {
+                const int changed = !foreign || mn != fmn || mx != fmx;
+                if (!foreign) busy = (lfc_busy_t){0, 0};
+                if (lfc_busy_step(&busy, changed, changed ? 0 : (double)(now - stable_since) / hz)) stable_since = now;
+                if (changed) {
                     fchg++;
                     foreign = 1; fmn = mn; fmx = mx; stable_since = now; active = 0; cur = cur_lo = 0;
                 }
@@ -575,12 +580,12 @@ static int session(int app)
                     game >= 0 && !foreign ? prev_hits[game] : 0, flast,
                     flast * tpl * 1000 / hz, cur, cur && tpl ? hz / (cur * tpl) : 0, tpl * 1e6 / hz, switches, writes, idles);
             if (foreign && fs_mx_hi)   /* who else writes the range, and how: once a frame (13.60's own) or once */
-                fprintf(t, "%s   hands off: range changed %u times in 5 s, MIN %u-%u MAX %u-%u\n", ts(), fchg, fs_mn_lo,
-                        fs_mn_hi, fs_mx_lo, fs_mx_hi);
+                fprintf(t, "%s   hands off: range changed %u times in 5 s%s, MIN %u-%u MAX %u-%u\n", ts(), fchg,
+                        busy.slow ? " (slow poll, not all seen)" : "", fs_mn_lo, fs_mn_hi, fs_mx_lo, fs_mx_hi);
             fchg = 0; fs_mn_lo = fs_mx_lo = ~0u; fs_mn_hi = fs_mx_hi = 0;
             fflush(t);
         }
-        usleep(idle ? LFC_IDLE_US : 500);
+        usleep(idle || (foreign && busy.slow) ? LFC_IDLE_US : 500);
     }
     /* put the range back only if LFC's range is still there, untouched, in the same mode (modeguard.h): a closing game
        has often changed the mode already, and the old range written into the new mode can stall the display */
