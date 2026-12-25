@@ -40,7 +40,7 @@ int main(void)
 
     int due = 0;
     for (int i = 0; i < 60; i++) due |= game_popup_due(&p, 300, m60, i % 15 == 0, i % 15 ? 2815 : 0);
-    CHECK(due && p.off == 0, "VRR reads off for a second now and then (13.60 between two frames): never called not active");
+    CHECK(due && p.done && !p.held, "VRR reads off for a second now and then (13.60 between two frames): never called not active");
 
     /* GTA 6 on 13.60: 60 and 120 Hz output are the same mode in the registers, only MAX tells them apart */
     memset(&p, 0, sizeof p);
@@ -55,6 +55,22 @@ int main(void)
     due = 0;
     for (int i = 0; i < 60; i++) due |= game_popup_due(&p, 400, m60, 0, i % 4 ? 1200 + 100 * (i % 7) : i % 8 ? 2815 : 0);
     CHECK(!due && p.mx == 2815, "a MAX that moves every frame (13.60 below the range): the same mode");
+
+    /* GTA 6 on 13.60 (a console's log): seconds of VRR off, on, off ... from the launch on, 20 s off in all */
+    static const int secs[] = {1, 5, 5, 1, 1, 2, 1, 5, 2, 1, 3, 4, 3, 1, 1, 3, 1, 2, 1, 1, 1};
+    memset(&p, 0, sizeof p);
+    due = 0;
+    for (unsigned i = 0; i < sizeof secs / sizeof secs[0]; i++)
+        for (int s = 0; s < secs[i]; s++) {
+            const int d = game_popup_due(&p, 500, m60, i % 2 == 0, i % 2 ? 2815 : 0);
+            if (d && i % 2 == 0) fails++, printf("FAIL: not active in a game that turns VRR off and on\n");
+            due += d;
+            if (d) game_popup_range(&p, 1125, 2815, L, b, sizeof b);
+        }
+    CHECK(due == 1 && p.done, "VRR off and on again while the game starts: measured once, never called not active");
+    memset(&p, 0, sizeof p);
+    game_popup_due(&p, 600, m60, 0, 2815);
+    CHECK(due_after(&p, 600, off, 1) == POPUP_SEEN_OFF_S, "VRR seen, then off (a long loading screen): not active only after 60 s");
 
     memset(&p, 0, sizeof p);
     CHECK(!game_popup_range(&p, 1125, 1125, L, b, sizeof b) && !game_popup_range(&p, 0, 2250, L, b, sizeof b) &&
