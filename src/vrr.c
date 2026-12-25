@@ -413,7 +413,7 @@ static mon_t monitor(uint64_t sink)
 
 /* After VRR is on: stay resident and say so when the display changes (another monitor, input or cable). One watcher
  * per boot: its pid is in watch.pid, checked against the live process (every payload is named payload.elf, so the
- * pid matters). /data/ps5-vrr-unlock/nowatch turns it off. Reads 9 bytes a second and writes nothing; a change counts
+ * pid matters). /data/ps5-vrr-unlock/nowatch turns its popups off (looked for at each change, no reboot needed). Reads 9 bytes a second and writes nothing; a change counts
  * once it has held for two readings (the record moves during an HDMI handshake). */
 #define NOWATCH STATEDIR "/nowatch"
 #define WATCHPID STATEDIR "/watch.pid"
@@ -460,11 +460,6 @@ static uint8_t w_shown[MON_LEN], w_last[MON_LEN];
 /* 1 = this payload is the display watcher (watch_tick once a second from now on) */
 static int watch_start(uint64_t sink, const uint8_t first[MON_LEN])
 {
-    struct stat st;
-    if (!stat(NOWATCH, &st)) {
-        say("  display watch: off (" NOWATCH ")\n");
-        return 0;
-    }
     if (watcher_running()) {
         say("  display watch: already running\n");
         return 0;
@@ -499,7 +494,11 @@ static int watch_tick(void)
     const mon_t m = mon_parse(now);
     char name[48];
     mon_name(&m, name, sizeof name);
-    say("  display watch: changed, now FreeSync %d HDMI 2.1 VRR %d (%s)\n", m.fs, m.hdmi, name[0] ? name : "no VRR");
+    const int quiet = !access(NOWATCH, F_OK);
+    say("  display watch: changed, now FreeSync %d HDMI 2.1 VRR %d (%s)%s\n", m.fs, m.hdmi, name[0] ? name : "no VRR",
+        quiet ? ", no popup (" NOWATCH ")" : "");
+    if (quiet)
+        return 1;
     if (name[0])
         notify("VRR on (%s).", name);
     else
@@ -511,7 +510,7 @@ static int watch_tick(void)
 static int lfc_begin(void)
 {
     const int lrc = lfc_start();
-    say("  LFC: %s\n", !lrc ? "on (log /data/vrr-lfcd.txt)"
+    say("  LFC: %s\n", !lrc ? (lfc_is_on() ? "on (log /data/vrr-lfcd.txt)" : "off, remembered (/data/ps5-vrr-unlock/lfc-off)")
                       : lrc > 0 ? "off, Sony's own LFC used (/data/ps5-vrr-unlock/lfc-native)"
                                 : "register check failed, not running");
     return !lrc;
@@ -656,7 +655,7 @@ int main(void)
         say("  HDMI 2.1 VRR display: the system's own VRR setting works, NOTHING written for VRR\n");
         /* Sony's VRR, but LFC can still help (firmware without its own LFC) */
         const int lfc = lfc_begin();
-        notify("VRR: this display has HDMI 2.1 VRR%s.\nUse Settings > Screen and Video > Video Output > VRR.", lfc ? " (+ LFC)" : "");
+        notify("VRR: this display has HDMI 2.1 VRR%s.\nUse Settings > Screen and Video > Video Output > VRR.", !lfc ? "" : lfc_is_on() ? " (+ LFC)" : " (LFC off)");
         resident(lfc, 0);
         if (g_out)
             fclose(g_out);
@@ -685,7 +684,7 @@ int main(void)
             snprintf(what, sizeof what, " " VRR_VERSION " (%s)", name);
     }
     const int lfc = lfc_begin();
-    notify("VRR on%s%s.\n%s", what, lfc ? " + LFC" : "",
+    notify("VRR on%s%s.\n%s", what, !lfc ? "" : lfc_is_on() ? " + LFC" : ", LFC off",
            kflag_ok ? "Launch your game (restart it if it's already running)."
                     : "Launch your game; if VRR is not active, restart the game once.");
     int watching = 0;
