@@ -524,12 +524,14 @@ static int session(int app)
     unsigned pass = 0;
     /* takeover.h: co = LFC runs over the console's own */
     static time_t co_given_up;   /* the game (its start) it did not work in */
+    static time_t co_proved;     /* the game it has worked in: a time without it there is only a break */
     static time_t co_told;       /* the game the popup said LFC has taken over in */
     static const lfc_co_t co_none;
     int own = !access(LFC_TAKEOVER, F_OK), co = 0;
     unsigned co_k = 2;           /* refreshes a frame gets */
     lfc_co_t cs = co_none;
-    uint64_t prev_pass = 0, ref_lo = 0, co_quiet = 0; /* ref_lo: the last moment the refresh had not begun */
+    uint64_t prev_pass = 0, ref_lo = 0, co_quiet = 0, co_again = 0; /* ref_lo: the last moment the refresh had not begun */
+    int co_flip = 0;             /* a plane flipped in this refresh */
     plane_pick_t pp = {-1, 0};
     for (;;) {
         if (g_term) { rc = S_TERM; break; }
@@ -566,13 +568,14 @@ static int session(int app)
             }
             /* flip: surface address change on the animating plane (re-picked every second); the other planes are only
                counted for that pick, so they are read less often */
-            const int others = game < 0 || pass % LFC_OTHER_PLANES == 0;
+            const int others = game < 0 || pass % LFC_OTHER_PLANES == 0 || (co && started);
             for (int n = 0; n < NHUBP; n++) {
                 if (foreign || (n != game && !others)) continue;
                 const uint32_t a = rr(R_SURF(n));
                 if (a == surf[n]) continue;
                 surf[n] = a;
                 hits[n]++;
+                co_flip = 1;
                 if (n == game) {
                     memmove(fl, fl + 1, 5 * sizeof fl[0]);
                     fl[5] = now;
@@ -606,20 +609,26 @@ static int session(int app)
                 /* (a value nobody writes is read again: the console may be writing it) */
                 if (cmx != cs.seen && !lfc_co_value(mn, cmx, bmin, bmax)) cmx = rr(R_MAX) + 1;
                 const unsigned cw = cs.con_writes;
-                const lfc_co_res_t res = lfc_co_step(&cs, started, ref_lines, mn, cmx, bmin, bmax, active ? cur : 0);
+                const lfc_co_res_t res = lfc_co_step(&cs, started, ref_lines, co_flip, mn, cmx, bmin, bmax, active ? cur : 0);
                 if (cs.con_writes != cw) co_quiet = now;
+                if (started) co_flip = 0;
+                if (cs.proved) co_proved = g_game_t0;
                 const int stall = now - last_frame_tsc > (uint64_t)(0.5 * hz);
                 ours = res == CO_OK && own && !stall;
                 if (!ours) {
                     if (res != CO_FOREIGN && !co_put_back(&cs, armed, bmin)) left_in_place(bmin, cs.seen);
-                    if (res == CO_GIVEUP || stall) {
+                    /* it worked in this game before (the home screen in front of it, a pause): only a break, without
+                       a popup. Else, or with a refresh out of the range, it is over for this game */
+                    const int brk = (res == CO_LOST || stall) && res != CO_RANGE && co_proved == g_game_t0;
+                    if (brk) co_again = now + (uint64_t)(LFC_CO_AGAIN_S * hz);
+                    else if (res == CO_LOST || res == CO_RANGE || stall) {
                         co_given_up = g_game_t0;
                         co_told = 0;
                         note("LFC: could not take over from the console's own.\nIt is the console's again in this game.");
                     }
-                    fprintf(t, "%s takeover ends: %s (last refresh %u lines, %u of %u corrected refreshes ran on)\n", ts(),
-                            res == CO_FOREIGN ? "another range" : stall ? "no refreshes" : res == CO_STOPPED ? "the console stopped writing"
-                            : res == CO_GIVEUP ? "not working here" : "switched off", ref_lines, cs.won, cs.tries);
+                    fprintf(t, "%s takeover %s: %s (last refresh %u lines, %u of %u corrected refreshes ran on)\n", ts(),
+                            brk ? "pauses" : "ends", res == CO_FOREIGN ? "another range" : stall ? "no refreshes" : res == CO_STOPPED ? "the console stopped writing"
+                            : res == CO_LOST ? "not working here" : res == CO_RANGE ? "a refresh out of the range" : "switched off", ref_lines, cs.won, cs.tries);
                     co = 0;
                     mx = rr(R_MAX) + 1;
                 } else if (!active && now - co_quiet > (uint64_t)(2 * hz) && cmx == bmax) {
@@ -657,7 +666,7 @@ static int session(int app)
                 }
                 /* the console's own LFC for certain (20 changes in a row, nothing but its two values): over it */
                 if (foreign && !lfc_co_value(mn, mx, bmin, bmax) && !lfc_co_value(mn, rr(R_MAX) + 1, bmin, bmax)) busy = (lfc_busy_t){0, 0};
-                if (foreign && own && busy.slow && co_given_up != g_game_t0 && lfc_same_mode(armed, mode_now())) {
+                if (foreign && own && busy.slow && co_given_up != g_game_t0 && now >= co_again && lfc_same_mode(armed, mode_now())) {
                     co = 1; foreign = 0; cs = co_none; cs.con = cs.seen = mx == bmin ? bmin : bmax; co_quiet = now;
                     nfl = 0; favg = 0; low_since = 0; held_logged = 0; calm_since = 0;
                     for (int n = 0; n < NHUBP; n++) { surf[n] = rr(R_SURF(n)); hits[n] = 0; }
