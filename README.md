@@ -109,6 +109,10 @@ example, every frame is shown on 2 refreshes, and at 25 fps on 3.
 - **Turn it off or on:** send `vrr-on.elf` again while it's running. VRR stays on either way.
 - **When the console manages the range itself** (13.60 does in some games, for example GTA 6), LFC steps aside on its
   own and takes over again once the range has been left alone for 2 to 3 seconds. You don't need to do anything.
+- **To use this LFC there too,** create an empty file or folder named `lfc-takeover` in `/data/ps5-vrr-unlock/`. It works
+  in a running game, within a few seconds, and deleting it gives the game back to the console's LFC. The refreshes get
+  more even, and frames stutter less below about 40 fps. Tested on one 13.60 console with GTA 6. If it doesn't work in a
+  game, the console's LFC takes over again by itself and a popup says so.
 
 ### LFC styles: Window and Even
 
