@@ -7,7 +7,7 @@ see their [release pages](https://github.com/hadobedo/ps5-freesync-vrr-unlock/re
 ## v1.3.9
 
 - **`lfc-takeover` stays on after a visit to the home screen.** In v1.3.8, going to the home screen could hand GTA 6 back to the console's LFC until the game was restarted. Now ours is back a few seconds after you return to the game, without a popup
-- **LFC no longer switches on by mistake with FGNG.** With 30 to 60 on a 48-60 Hz range and the game a little under 30 fps, LFC took FGNG's two frames for one slow one, and went on and off again every few seconds. It also filled the log
+- **LFC no longer switches on by mistake with FGNG.** With 30 to 60 on a 48-60 Hz range and the game a little under 30 fps, LFC took FGNG's two frames for one slow one, and went on and off again every few seconds. It also filled the log ([#25](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/25))
 
 ## v1.3.8
 
