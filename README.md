@@ -47,7 +47,8 @@ this turns VRR on for HDMI 2.1 TVs as well.
 1. Jailbreak.
 2. Download `vrr-on.elf` from [Releases](../../releases/latest).
 3. Send `vrr-on.elf` to your payload loader (port 9021).
-4. Wait for the notification, for example **"VRR on (FreeSync 48-165 Hz) + LFC."**
+4. Wait for the notification, for example **"VRR on v1.3.8 (FreeSync 48-165 Hz) + LFC."** The number
+   is the release you sent.
 5. Firmware 5.02 and newer: if VRR doesn't kick in, set Settings > Screen and Video > Video Output > VRR to
    **Automatic**. You only need to do this once.
 6. Launch your game. If it was already running, restart it: a running game keeps the video mode it started with.
@@ -70,8 +71,8 @@ The release has two files:
 
 | Notification | What to do |
 | --- | --- |
-| VRR on (FreeSync 48-165 Hz) + LFC. | Working. Launch your game (restart it if it's already running) |
-| VRR on (untested firmware) + LFC. | Working on a firmware nobody has tested yet. Please report how it goes |
+| VRR on v1.3.8 (FreeSync 48-165 Hz) + LFC. | Working. Launch your game (restart it if it's already running) |
+| VRR on v1.3.8 (untested firmware) + LFC. | Working on a firmware nobody has tested yet. Please report how it goes |
 | ...if VRR is not active, restart the game once. | Firmware 4.51 only: a game may get VRR from its second launch |
 | VRR: this display reports no FreeSync or HDMI 2.1 VRR. | Turn FreeSync on in the monitor's own menu (or try another HDMI input), then send again |
 | VRR: this display has HDMI 2.1 VRR (+ LFC). | Your TV doesn't need this: use the PS5's own VRR setting. LFC still runs |

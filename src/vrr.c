@@ -27,6 +27,7 @@
 #include "find/find.h"
 #include "profiles.h"
 #include "state.h"
+#include "version.h"
 #include "lfc/lfcd.h"
 #include "lfc/unlockfps.h"
 
@@ -541,7 +542,7 @@ int main(void)
         line_buffered(g_out);
     const uint32_t fwfull = kernel_get_fw_version();
     const uint16_t fw = fwfull >> 16;
-    say("\nps5-vrr-unlock %s | firmware %#010x\n", CHECK ? "probe" : "on", fwfull);
+    say("\nps5-vrr-unlock %s " VRR_VERSION " | firmware %#010x\n", CHECK ? "probe" : "on", fwfull);
     g_pid = find_pid("SceSysAvControl");
     say("  SceSysAvControl pid %d\n", g_pid);
     if (g_pid < 0) { say("  not found, NOTHING written\n"); fail(); return 1; }
@@ -675,13 +676,13 @@ int main(void)
     const int kflag_ok = !(pf && pf->kflag) || !set_kflag(pf->kflag, 7);
 
     /* a game that is already running keeps the video mode it opened with: it needs a restart to get VRR */
-    char what[64] = "", name[48] = "";
+    char what[128] = " " VRR_VERSION, name[48] = "";
     if (!pf)
-        snprintf(what, sizeof what, " (untested firmware)");
+        snprintf(what, sizeof what, " " VRR_VERSION " (untested firmware)");
     else {
         mon_name(&mon, name, sizeof name);
         if (name[0])
-            snprintf(what, sizeof what, " (%s)", name);
+            snprintf(what, sizeof what, " " VRR_VERSION " (%s)", name);
     }
     const int lfc = lfc_begin();
     notify("VRR on%s%s.\n%s", what, lfc ? " + LFC" : "",
