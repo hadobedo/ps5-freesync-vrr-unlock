@@ -53,7 +53,8 @@ this turns VRR on for HDMI 2.1 TVs as well.
 6. Launch your game. If it was already running, restart it: a running game keeps the video mode it started with.
 
 It lasts until you reboot. To have it every boot, add `vrr-on.elf` to your autoloader. Load it **once** per boot:
-sending it a second time turns LFC off (see [LFC](#lfc-low-frame-rates)).
+sending it again later turns LFC off (see [LFC](#lfc-low-frame-rates)). A second send within the first minute changes
+nothing.
 
 **How to check that VRR works:** many FreeSync monitors can show the current refresh rate in their menu or as an
 overlay. In a game whose frame rate moves, that number should move with it.
@@ -77,6 +78,7 @@ The release has two files:
 | VRR: this firmware is not supported yet. | Nothing was changed. Send `vrr-probe.elf` and [report it](#reporting-a-problem) |
 | VRR: could not apply. Nothing changed. | Look at `/data/ps5-vrr-unlock.txt` and [report it](#reporting-a-problem) |
 | VRR: could not apply. Part was changed: reboot before trying again. | Reboot first, then [report it](#reporting-a-problem) |
+| VRR is already running. Sent twice: nothing changed. | You sent `vrr-on.elf` again within its first minute. Everything stays on. To turn LFC off, wait a minute and send it again |
 | VRR: not turned on. unlockfps is set to 60 Hz... | See [GTA VI Unlock FPS](#gta-vi-unlock-fps) |
 | LFC off. VRR stays on until reboot. | You sent `vrr-on.elf` again. Send it once more to turn LFC back on |
 | LFC on. | LFC is back on |
