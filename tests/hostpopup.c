@@ -9,7 +9,7 @@ static int fails;
 /* looks until it is due (0: not within 60) */
 static int due_after(game_popup_t *p, long game, lfc_mode_t m, int off)
 {
-    for (int i = 1; i <= 60; i++) if (game_popup_due(p, game, m, off)) return i;
+    for (int i = 1; i <= 60; i++) if (game_popup_due(p, game, m, off, off ? 0 : 2815)) return i;
     return 0;
 }
 
@@ -20,7 +20,7 @@ int main(void)
     game_popup_t p;
     char b[512];
     memset(&p, 0, sizeof p);
-    CHECK(due_after(&p, 100, m60, 0) == POPUP_ON_S, "a mode with VRR: measured once it has held 10 s");
+    CHECK(due_after(&p, 100, m60, 0) == POPUP_ON_S, "a mode with VRR: measured once it has held 6 s");
     CHECK(!due_after(&p, 100, m60, 0), "... and only once");
     CHECK(game_popup_range(&p, 1125, 1406, L60, b, sizeof b) && !strncmp(b, "VRR in this game: 48-60 Hz.\n", 28) && strstr(b, "60 Hz output"),
           "60 Hz output: 48-60 Hz, and what to do about it");
@@ -33,14 +33,29 @@ int main(void)
 
     CHECK(due_after(&p, 200, off, 1) == POPUP_OFF_S, "the next game, without VRR: said after 20 s");
     game_popup_off(&p, 59.9, 1, b, sizeof b);
-    CHECK(strstr(b, "not active in this game (60 Hz output).\nTurn on 120 Hz") && strstr(b, "then restart") && strstr(b, "Automatic"), "... with 60 Hz output and the VRR setting named");
+    CHECK(strstr(b, "not active in this game (60 Hz output).\nPS4 games don't get VRR. For a PS5 game: turn on 120 Hz") && strstr(b, "then restart") && strstr(b, "Automatic"), "... with 60 Hz output and the VRR setting named");
     CHECK(!due_after(&p, 200, off, 1), "... once");
     game_popup_off(&p, 119.9, 0, b, sizeof b);
     CHECK(!strcmp(b, "VRR is not active in this game.\nRestart the game."), "120 Hz output, firmware without a VRR setting: no more than that");
 
     int due = 0;
-    for (int i = 0; i < 60; i++) due |= game_popup_due(&p, 300, m60, i % 15 == 0);
+    for (int i = 0; i < 60; i++) due |= game_popup_due(&p, 300, m60, i % 15 == 0, i % 15 ? 2815 : 0);
     CHECK(due && p.off == 0, "VRR reads off for a second now and then (13.60 between two frames): never called not active");
+
+    /* GTA 6 on 13.60: 60 and 120 Hz output are the same mode in the registers, only MAX tells them apart */
+    memset(&p, 0, sizeof p);
+    for (int i = 0; i < 3; i++) game_popup_due(&p, 400, m60, 0, 1407);
+    int n = 1;
+    while (n < 60 && !game_popup_due(&p, 400, m60, 0, 2815)) n++;
+    CHECK(n == POPUP_ON_S && p.mx == 2815, "60 to 120 Hz output while it holds: the 6 s start again");
+    for (n = 1; n < 60 && !game_popup_due(&p, 400, m60, 0, 1407); n++) ;
+    CHECK(n == POPUP_LOW_S && p.mx == 1407, "back to 60 Hz output later: measured again");
+    for (n = 1; n < 60 && !game_popup_due(&p, 400, m60, 0, 2815); n++) ;
+    CHECK(n == POPUP_ON_S, "and to 120 Hz again");
+    due = 0;
+    for (int i = 0; i < 60; i++) due |= game_popup_due(&p, 400, m60, 0, i % 4 ? 1200 + 100 * (i % 7) : i % 8 ? 2815 : 0);
+    CHECK(!due && p.mx == 2815, "a MAX that moves every frame (13.60 below the range): the same mode");
+
     memset(&p, 0, sizeof p);
     CHECK(!game_popup_range(&p, 1125, 1125, L, b, sizeof b) && !game_popup_range(&p, 0, 2250, L, b, sizeof b) &&
           !game_popup_range(&p, 1125, 2250, 0, b, sizeof b) && !p.shown, "no range or no measurement: no popup");
