@@ -9,6 +9,7 @@
 #  - the popup with the range a game gets (src/lfc/gamepopup.h, tests/hostpopup.c);
 #  - the range LFC writes while it is on (src/lfc/target.h, tests/hosttarget.c);
 #  - which plane LFC times flips on (src/lfc/plane.h, tests/hostplane.c).
+#  - LFC over the console's own (src/lfc/takeover.h, tests/hosttakeover.c).
 #  - when LFC may write the display's range (src/lfc/modeguard.h, tests/hostguard.c).
 #  - unlockfps's fixed 60 Hz setup, which vrr-on refuses (src/lfc/unlockfps.h, tests/hostunlockfps.c).
 #  - which second send of vrr-on.elf turns LFC off or on (src/lfc/resend.h, tests/hostresend.c).
@@ -57,6 +58,8 @@ ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostpopup" tests/hostpopup.c
 "$OUT/hostpopup" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostguard" tests/hostguard.c
 "$OUT/hostguard" || fail=1
+${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hosttakeover" tests/hosttakeover.c
+"$OUT/hosttakeover" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hosttarget" tests/hosttarget.c
 "$OUT/hosttarget" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostplane" tests/hostplane.c
