@@ -31,6 +31,8 @@
  *   - every write only into the display mode LFC armed for, over the range it left there (modeguard.h).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
  *     are stable for 2 s, takes them as the new baseline (the old one back too: VRR off and on again).
+ *   - the console's own LFC there (it keeps writing two values of its own) and LFC_TAKEOVER: LFC corrects its MAX
+ *     early in each refresh instead of the hands off (takeover.h).
  *   - FGNG (ps5-fgng): stands down (baseline restored) while it measures the display (looked for every 100 ms) and,
  *     its loader running, for the start of each game; during frame generation LFC locks only once the low frame time
  *     has lasted 3 s (fghold.h).
@@ -57,6 +59,7 @@
 #include "fghold.h"
 #include <ps5/kernel.h>
 #include "idle.h"
+#include "takeover.h"
 #include "plane.h"
 #include "modeguard.h"
 #include "unlockfps.h"
@@ -83,6 +86,7 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define TOGGLEFILE "/data/vrr-lfc-toggle"
 #define LFC_NATIVE "/data/ps5-vrr-unlock/lfc-native"
 #define LFC_EVEN "/data/ps5-vrr-unlock/lfc-even" /* the even lock instead of the window (target.h) */
+#define LFC_TAKEOVER "/data/ps5-vrr-unlock/lfc-takeover" /* LFC over the console's own (takeover.h) */
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 #define PREVLOG "/data/vrr-lfcd-prev.txt" /* the boot before's log (a crash's last lines) */
@@ -320,6 +324,31 @@ static int stop_reason(void)
     return -1;
 }
 
+/* takeover.h: MAX alone, over the value just read there, in the armed mode; 0 = not written */
+static int co_write(lfc_mode_t armed, uint32_t bmin, uint32_t over, uint32_t mx)
+{
+    if (!lfc_may_write(armed, mode_now(), rr(R_MIN) + 1, rr(R_MAX) + 1, bmin, over)) return 0;
+    wr(R_MAX, mx - 1);
+    return 1;
+}
+/* the takeover ends: the console's last value again. Mostly it writes that itself at the next refresh; where it does
+ * not, LFC does, right after a refresh begins (0.15 s at most). 0 = LFC's is still there (another mode, no refreshes) */
+static int co_put_back(const lfc_co_t *co, lfc_mode_t armed, uint32_t bmin)
+{
+    if (co->seen == co->con) return 1;
+    const uint64_t t0 = sceKernelReadTsc();
+    uint32_t fr = rr(R_FRAME);
+    while (sceKernelReadTsc() - t0 < (uint64_t)(0.15 * hz)) {
+        usleep(300);
+        const uint32_t f = rr(R_FRAME);
+        const int began = f != fr;
+        fr = f;
+        if (rr(R_MAX) + 1 != co->seen) return 1;
+        if (began && co_write(armed, bmin, co->seen, co->con)) return 1;
+    }
+    return 0;
+}
+
 /* LFC's own range (MIN / MAX, lines) that it had to leave in the registers because the display mode changed under it
  * (modeguard.h: never written into another mode). It is not the driver's range: never taken as a baseline, here or in
  * the next game, until the registers read something else (0 / 0: none) */
@@ -375,6 +404,14 @@ static int session(int app)
     uint64_t fl_used = 0, calm_since = 0, low_since = 0;
     int idle = 0, idles = 0, held_logged = 0, timed = 0; /* timed: last_frame_tsc is a refresh's start */
     unsigned pass = 0;
+    /* takeover.h: co = LFC runs over the console's own */
+    static time_t co_given_up;   /* the game (its start) it did not work in */
+    static time_t co_told;       /* the game the popup said LFC has taken over in */
+    static const lfc_co_t co_none;
+    int own = !access(LFC_TAKEOVER, F_OK), co = 0;
+    unsigned co_k = 2;           /* refreshes a frame gets */
+    lfc_co_t cs = co_none;
+    uint64_t prev_pass = 0, ref_lo = 0, co_quiet = 0; /* ref_lo: the last moment the refresh had not begun */
     plane_pick_t pp = {-1, 0};
     for (;;) {
         if (g_term) { rc = S_TERM; break; }
@@ -396,8 +433,11 @@ static int session(int app)
             /* refresh: calibrate ticks per line from the hardware's own line count of the last refresh. Hands off,
                nothing but the range is read: the frame counter and the surfaces start again when it ends */
             const uint32_t fr = foreign ? last_frame : rr(R_FRAME);
+            const uint32_t started = fr - last_frame;
+            uint32_t ref_lines = 0;
             if (fr != last_frame) {
-                const uint32_t lines = rr(R_LAST) >> 16;
+                const uint32_t lines = ref_lines = rr(R_LAST) >> 16;
+                ref_lo = prev_pass;
                 if (timed && fr == last_frame + 1 && lines >= bmin && lines <= bmax + 2) {
                     const double v = (double)(now - last_frame_tsc) / lines;
                     tpl = tpl ? tpl * 0.95 + v * 0.05 : v;
@@ -435,13 +475,40 @@ static int session(int app)
                 memset(hits, 0, sizeof hits);
             }
             /* ownership check (every LFC_RANGE_EVERY passes; a write checks again first) */
-            const int check = foreign || pass % LFC_RANGE_EVERY == 0;
+            const int check = foreign || co || pass % LFC_RANGE_EVERY == 0;
             /* the range as LFC left it: its own (cur_lo / cur), else the baseline (cur = 0: nothing written yet) */
             const uint32_t want_mn = active && cur ? cur_lo : bmin, want_mx = active && cur ? cur : bmax;
-            const uint32_t mn = check ? rr(R_MIN) + 1 : want_mn, mx = check ? rr(R_MAX) + 1 : want_mx;
+            const uint32_t mn = check ? rr(R_MIN) + 1 : want_mn;
+            uint32_t mx = check ? rr(R_MAX) + 1 : want_mx;
             /* hands off: every reading, the baseline's too, has to stay put for 2 s before LFC takes it (13.60's own
                LFC rewrites MAX on every frame below the range: LFC stays out of that, with one log line) */
-            const int ours = !foreign && mn == want_mn && mx == want_mx;
+            int ours = !foreign && mn == want_mn && mx == want_mx;
+            uint32_t cmx = mx;
+            if (co) {
+                /* (a value nobody writes is read again: the console may be writing it) */
+                if (cmx != cs.seen && !lfc_co_value(mn, cmx, bmin, bmax)) cmx = rr(R_MAX) + 1;
+                const unsigned cw = cs.con_writes;
+                const lfc_co_res_t res = lfc_co_step(&cs, started, ref_lines, mn, cmx, bmin, bmax, active ? cur : 0);
+                if (cs.con_writes != cw) co_quiet = now;
+                const int stall = now - last_frame_tsc > (uint64_t)(0.5 * hz);
+                ours = res == CO_OK && own && !stall;
+                if (!ours) {
+                    if (res != CO_FOREIGN && !co_put_back(&cs, armed, bmin)) left_in_place(bmin, cs.seen);
+                    if (res == CO_GIVEUP || stall) {
+                        co_given_up = g_game_t0;
+                        co_told = 0;
+                        note("LFC: could not take over from the console's own.\nIt is the console's again in this game.");
+                    }
+                    fprintf(t, "%s takeover ends: %s (last refresh %u lines, %u of %u corrected refreshes ran on)\n", ts(),
+                            res == CO_FOREIGN ? "another range" : stall ? "no refreshes" : res == CO_STOPPED ? "the console stopped writing"
+                            : res == CO_GIVEUP ? "not working here" : "switched off", ref_lines, cs.won, cs.tries);
+                    co = 0;
+                    mx = rr(R_MAX) + 1;
+                } else if (!active && now - co_quiet > (uint64_t)(2 * hz) && cmx == bmax) {
+                    co = 0; /* the console's LFC is not running (a high frame rate): the plain watch again */
+                    fprintf(t, "%s the console's LFC is quiet, LFC watching\n", ts());
+                }
+            }
             if (!ours) {
                 if (!foreign) { fprintf(t, "%s registers changed to %u/%u by someone else, hands off\n", ts(), mn, mx); sync_log(); }
                 if (mn < fs_mn_lo) fs_mn_lo = mn;
@@ -468,6 +535,17 @@ static int session(int app)
                     next_pick = now + (uint64_t)hz;
                     if (back) fprintf(t, "%s registers back to %u/%u for 2 s, LFC watching again\n", ts(), bmin, bmax);
                     else fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt);
+                    sync_log();
+                }
+                /* the console's own LFC for certain (20 changes in a row, nothing but its two values): over it */
+                if (foreign && !lfc_co_value(mn, mx, bmin, bmax) && !lfc_co_value(mn, rr(R_MAX) + 1, bmin, bmax)) busy = (lfc_busy_t){0, 0};
+                if (foreign && own && busy.slow && co_given_up != g_game_t0 && lfc_same_mode(armed, mode_now())) {
+                    co = 1; foreign = 0; cs = co_none; cs.con = cs.seen = mx == bmin ? bmin : bmax; co_quiet = now;
+                    nfl = 0; favg = 0; low_since = 0; held_logged = 0; calm_since = 0;
+                    for (int n = 0; n < NHUBP; n++) { surf[n] = rr(R_SURF(n)); hits[n] = 0; }
+                    last_frame = rr(R_FRAME); last_frame_tsc = now; timed = 0; ref_lo = 0;
+                    next_pick = now + (uint64_t)hz;
+                    fprintf(t, "%s the console's own LFC runs here: LFC over it (" LFC_TAKEOVER ")\n", ts());
                     sync_log();
                 }
             } else if (tpl > 0) {
@@ -497,7 +575,7 @@ static int session(int app)
                     F = favg;
                     flast = F;
                 }
-                if (!lfc_idle_calm(F, bmax, active))
+                if (co || !lfc_idle_calm(F, bmax, active))
                     calm_since = 0;
                 else if (!calm_since)
                     calm_since = now;
@@ -508,7 +586,7 @@ static int session(int app)
                 /* LFC on: the frame time past 0.92 x MAX; during a frame generation session only once that has lasted
                    FG_ENGAGE_S (fghold.h: a pause in generation must not lock the refresh under it) */
                 uint32_t lo = 0;
-                const uint32_t p = F > 0 ? lfc_target(F, bmin, bmax, window, &lo) : 0; /* 0: VRR shows F as it is */
+                const uint32_t p = F <= 0 ? 0 : co ? lfc_co_target(F, bmin, bmax, &co_k) : lfc_target(F, bmin, bmax, window, &lo); /* 0: VRR shows F as it is */
                 if (!active && F > 0.92 * bmax && p) {
                     if (!low_since) low_since = now;
                     const double low_s = (double)(now - low_since) / hz;
@@ -536,12 +614,14 @@ static int session(int app)
                     if (!stale) fprintf(t, "%s   frame %.1f ms (%.1f fps)\n", ts(), F * tpl * 1000 / hz, hz / (F * tpl));
                     sync_log();
                     low_since = 0;
-                    if (cur) { /* (cur 0: nothing written yet) */
+                    if (cur && !co) { /* (cur 0: nothing written yet) */
                         if (set_range_guarded(armed, cur_lo, cur, bmin, bmax)) writes++;
                         else { fprintf(t, "%s the display mode changed: range left to the system\n", ts()); sync_log(); left_ours(cur_lo, cur, bmin, bmax); }
                     }
                     active = 0;
                     cur = cur_lo = 0;
+                } else if (co) { /* (written further down, in time with the refresh) */
+                    if (active && F > 0 && lfc_retarget(p, cur)) { cur = p; cur_lo = bmin; }
                 } else if (active && F > 0) {
                     if (lfc_retarget(p, cur)) {
                         if (set_range_guarded(armed, cur ? cur_lo : bmin, cur ? cur : bmax, lo, p)) { writes++; cur = p; cur_lo = lo; }
@@ -554,6 +634,20 @@ static int session(int app)
                 }
             }
         }
+        if (co) {
+            /* LFC's MAX over the console's, or the console's last one once LFC is off again */
+            const uint32_t want = active && cur ? lfc_co_max(&cs, cur, co_k, bmax) : cs.con;
+            if (cs.seen != want && tpl > 0) {
+                if (ref_lo && lfc_co_in_time((double)(sceKernelReadTsc() - ref_lo) / tpl, bmin)) {
+                    if (co_write(armed, bmin, cs.seen, want)) {
+                        lfc_co_wrote(&cs, want, bmin);
+                        writes++;
+                        if (active && co_told != g_game_t0) { co_told = g_game_t0; note("LFC: ours instead of the console's in this game."); }
+                    }
+                } else if (cs.late_at != last_frame) { cs.late++; cs.late_at = last_frame; }
+            }
+        }
+        prev_pass = now;
         if (now >= next_fast) {   /* a game closing changes the mode soon after: stop writing at once */
             next_fast = now + (uint64_t)(hz / 10);
             if (sceSystemServiceGetAppIdOfRunningBigApp() != app) { rc = S_CLOSED; break; }
@@ -562,6 +656,8 @@ static int session(int app)
         if (now >= next_check) {
             next_check = now + (uint64_t)hz;
             tick();
+            own = !access(LFC_TAKEOVER, F_OK);
+            if (!own && co_told == g_game_t0 && co_told) { co_told = 0; note("LFC: the console's own again in this game."); }
             const int sr = stop_reason();
             if (sr >= 0) { rc = sr; break; }
             if (fg_hold()) { rc = S_FG; break; }
@@ -582,6 +678,9 @@ static int session(int app)
             if (foreign && fs_mx_hi)   /* who else writes the range, and how: once a frame (13.60's own) or once */
                 fprintf(t, "%s   hands off: range changed %u times in 5 s%s, MIN %u-%u MAX %u-%u\n", ts(), fchg,
                         busy.slow ? " (slow poll, not all seen)" : "", fs_mn_lo, fs_mn_hi, fs_mx_lo, fs_mx_hi);
+            if (co)
+                fprintf(t, "%s   takeover: console wrote %u, LFC %u, too late %u, %u of %u corrected refreshes ran on\n", ts(),
+                        cs.con_writes, cs.writes, cs.late, cs.won, cs.tries);
             fchg = 0; fs_mn_lo = fs_mx_lo = ~0u; fs_mn_hi = fs_mx_hi = 0;
             fflush(t);
         }
@@ -589,7 +688,8 @@ static int session(int app)
     }
     /* put the range back only if LFC's range is still there, untouched, in the same mode (modeguard.h): a closing game
        has often changed the mode already, and the old range written into the new mode can stall the display */
-    if (!foreign && active && cur && !set_range_guarded(armed, cur_lo, cur, bmin, bmax)) {
+    if (co) { if (!co_put_back(&cs, armed, bmin)) left_in_place(bmin, cs.seen); }
+    else if (!foreign && active && cur && !set_range_guarded(armed, cur_lo, cur, bmin, bmax)) {
         left_ours(cur_lo, cur, bmin, bmax);
         fprintf(t, "%s range left as the system set it (%u/%u, V_TOTAL %u, was %u)\n", ts(), rr(R_MIN) + 1, rr(R_MAX) + 1,
                 rr(R_VT) + 1, armed.vt);
