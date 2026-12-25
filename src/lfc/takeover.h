@@ -23,11 +23,11 @@
  * Not with the even lock: that one moves MIN, which the console never writes back.
  *
  * It ends when a refresh comes out of the range (CO_RANGE), or when its values do not count (CO_LOST): the refreshes end
- * at the console's MAX all the same. A refresh that a picture ended at bmin says nothing about the values: there was
- * none in 12000 corrected refreshes of GTA 6, but on the way to the home screen, whose own plane flips over the game's,
- * 20 of about 30 ended at bmin (v1.3.8 gave up there, 25 Dec). So those with a flip on any plane are not counted.
- * Out of the range is for the rest of the game, the other one too unless the values have counted in this game before
- * (`proved`): then LFC only waits LFC_CO_AGAIN_S and takes over again once the console's LFC is seen running. */
+ * at the console's MAX all the same. A refresh with a flip on any plane may have ended for that and is not counted.
+ * On the way to the home screen many corrected refreshes end at bmin (about 20 of 30, 25 Dec; none of 12000 in GTA 6
+ * itself), also without a flip LFC sees: why is not known. v1.3.8 gave up for the whole game there.
+ * So out of the range is for the rest of the game, the other one only if the values have never counted in this game
+ * (`proved`): else LFC waits LFC_CO_AGAIN_S and takes over again once the console's LFC is seen running. */
 #ifndef LFC_TAKEOVER_H
 #define LFC_TAKEOVER_H
 #include <stdint.h>
