@@ -22,8 +22,12 @@
  *    turned off: MIN = MAX = bmin for good) its last value is put back.
  * Not with the even lock: that one moves MIN, which the console never writes back.
  *
- * It gives up for the rest of the game (GIVEUP) when a refresh comes out of the range, or when its values do not count
- * (the refreshes end at the console's MAX all the same). */
+ * It ends when a refresh comes out of the range (CO_RANGE), or when its values do not count (CO_LOST): the refreshes end
+ * at the console's MAX all the same. A refresh with a flip on any plane may have ended for that and is not counted.
+ * On the way to the home screen many corrected refreshes end at bmin (about 20 of 30, 25 Dec; none of 12000 in GTA 6
+ * itself), also without a flip LFC sees: why is not known. v1.3.8 gave up for the whole game there.
+ * So out of the range is for the rest of the game, the other one only if the values have never counted in this game
+ * (`proved`): else LFC waits LFC_CO_AGAIN_S and takes over again once the console's LFC is seen running. */
 #ifndef LFC_TAKEOVER_H
 #define LFC_TAKEOVER_H
 #include <stdint.h>
@@ -32,6 +36,7 @@
 #define LFC_CO_TRIES 60     /* refreshes LFC corrected before it is judged ... */
 #define LFC_CO_WON_MIN 0.7  /* ... at least this share of them has to run past bmin */
 #define LFC_CO_SLACK 8      /* lines */
+#define LFC_CO_AGAIN_S 5.0  /* it worked in this game before: the wait until the next try */
 
 typedef struct {
     uint32_t con;            /* the console's last MAX */
@@ -40,6 +45,7 @@ typedef struct {
     unsigned silent;         /* refreshes begun since the console last wrote */
     int fought;              /* this refresh: LFC's MAX is over the console's bmin */
     unsigned tries, won;     /* refreshes fought, and those that ran past bmin */
+    int proved;              /* LFC's MAX has counted over LFC_CO_TRIES refreshes */
     unsigned con_writes, writes, late; /* late: refreshes left at the console's value */
     uint32_t late_at;        /* ... the last of them */
 } lfc_co_t;
@@ -74,26 +80,33 @@ static inline uint32_t lfc_co_max(const lfc_co_t *s, uint32_t ours, unsigned k, 
     return s->rep + 1 < k ? ours : bmax;
 }
 
-typedef enum { CO_OK, CO_FOREIGN, CO_STOPPED, CO_GIVEUP } lfc_co_res_t;
+typedef enum { CO_OK, CO_FOREIGN, CO_STOPPED, CO_RANGE, CO_LOST } lfc_co_res_t;
 
-/* one pass: started = refreshes begun since the last pass, lines = the length of the last one, mn / mx = the range now,
- * ours = LFC's MAX (0: LFC is off). CO_FOREIGN: a range neither of them wrote. CO_STOPPED: the console has stopped */
-static inline lfc_co_res_t lfc_co_step(lfc_co_t *s, uint32_t started, uint32_t lines, uint32_t mn, uint32_t mx,
-                                       uint32_t bmin, uint32_t bmax, uint32_t ours)
+/* one more fought refresh, won or lost. 0 = its values do not count: too many lost */
+static inline int lfc_co_judge(lfc_co_t *s, int won)
+{
+    s->tries++;
+    s->won += won;
+    if (s->tries < LFC_CO_TRIES) return 1;
+    if (s->won < LFC_CO_WON_MIN * s->tries) return 0;
+    s->proved = 1;
+    s->tries /= 2, s->won /= 2; /* the recent ones count */
+    return 1;
+}
+
+/* one pass: started = refreshes begun since the last pass, lines = the length of the last one, flip = a plane
+ * flipped in it (it may have ended for that), mn / mx = the range now, ours = LFC's MAX (0: LFC is off).
+ * CO_FOREIGN: a range neither of them wrote. CO_STOPPED: the console has stopped */
+static inline lfc_co_res_t lfc_co_step(lfc_co_t *s, uint32_t started, uint32_t lines, int flip, uint32_t mn,
+                                       uint32_t mx, uint32_t bmin, uint32_t bmax, uint32_t ours)
 {
     if (started) {
-        if (started == 1 && s->writes && (lines + LFC_CO_SLACK < bmin || lines > bmax + LFC_CO_SLACK)) return CO_GIVEUP;
-        if (started == 1 && s->fought) {
-            s->tries++;
-            s->won += lines > bmin + LFC_CO_SLACK;
-            if (s->tries >= LFC_CO_TRIES) {
-                if (s->won < LFC_CO_WON_MIN * s->tries) return CO_GIVEUP;
-                s->tries /= 2, s->won /= 2; /* the recent ones count */
-            }
-        }
+        if (started == 1 && s->writes && (lines + LFC_CO_SLACK < bmin || lines > bmax + LFC_CO_SLACK)) return CO_RANGE;
+        const int judged = started == 1 && s->fought, won = lines > bmin + LFC_CO_SLACK;
         s->fought = 0;
         s->silent += started;
         s->rep += started;
+        if (judged && (won || !flip) && !lfc_co_judge(s, won)) return CO_LOST;
     }
     if (mn != bmin) return CO_FOREIGN;
     if (mx != s->seen) {

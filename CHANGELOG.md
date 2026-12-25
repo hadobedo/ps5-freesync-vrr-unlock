@@ -4,6 +4,10 @@ What changed in each release. A release's notes on GitHub are its section here, 
 the files below it (`.github/workflows/tests.yml`): write the section before the release is made. v1.3.3 and older:
 see their [release pages](https://github.com/hadobedo/ps5-freesync-vrr-unlock/releases).
 
+## v1.3.9
+
+- **`lfc-takeover` stays on after a visit to the home screen.** In v1.3.8, going to the home screen could hand GTA 6 back to the console's LFC until the game was restarted. Now ours is back a few seconds after you return to the game, without a popup
+
 ## v1.3.8
 
 - **New option: our LFC in GTA 6 on 13.60.** There the console runs its own LFC, and ours used to stay out of it. Create an empty file or folder `/data/ps5-vrr-unlock/lfc-takeover` and ours is used instead, also in a running game. The refresh rate stays much steadier, and frames stutter less below about 40 fps. Delete it and the console's is back. A popup says so both ways. Off without the file. Tested on one 13.60 console with GTA 6 ([#22](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/22))
