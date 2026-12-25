@@ -47,7 +47,7 @@ this turns VRR on for HDMI 2.1 TVs as well.
 1. Jailbreak.
 2. Download `vrr-on.elf` from [Releases](../../releases/latest).
 3. Send `vrr-on.elf` to your payload loader (port 9021).
-4. Wait for the notification, for example **"VRR on v1.3.8 (FreeSync 48-165 Hz) + LFC."** The number
+4. Wait for the notification, for example **"VRR on v1.3.9 (FreeSync 48-165 Hz) + LFC."** The number
    is the release you sent.
 5. Firmware 5.02 and newer: if VRR doesn't kick in, set Settings > Screen and Video > Video Output > VRR to
    **Automatic**. You only need to do this once.
@@ -65,14 +65,14 @@ The release has two files:
 | File | What it does |
 | --- | --- |
 | `vrr-on.elf` | Turns VRR on, then stays running for LFC and the display popups |
-| `vrr-probe.elf` | Only reads and writes a report to `/data/vrr-probe.txt`. It never changes anything. Use it for a bug report |
+| `vrr-probe.elf` | Only reads and writes a report to `/data/vrr-probe.txt`. It never changes anything. You only need it when VRR doesn't turn on or your firmware isn't supported yet |
 
 ## What the messages mean
 
 | Notification | What to do |
 | --- | --- |
-| VRR on v1.3.8 (FreeSync 48-165 Hz) + LFC. | Working. Launch your game (restart it if it's already running) |
-| VRR on v1.3.8 (untested firmware) + LFC. | Working on a firmware nobody has tested yet. Please report how it goes |
+| VRR on v1.3.9 (FreeSync 48-165 Hz) + LFC. | Working. Launch your game (restart it if it's already running) |
+| VRR on v1.3.9 (untested firmware) + LFC. | Working on a firmware nobody has tested yet. Please report how it goes |
 | ...if VRR is not active, restart the game once. | Firmware 4.51 only: a game may get VRR from its second launch |
 | VRR: this display reports no FreeSync or HDMI 2.1 VRR. | Turn FreeSync on in the monitor's own menu (or try another HDMI input), then send again |
 | VRR: this display has HDMI 2.1 VRR (+ LFC). | Your TV doesn't need this: use the PS5's own VRR setting. LFC still runs |
@@ -185,16 +185,17 @@ GTA VI Unlock FPS set to a fixed 60 Hz (`refresh_hz=60`) together with VRR crash
 
 ## Reporting a problem
 
-1. Send `vrr-probe.elf` (it only reads, so it's safe even with VRR on). Wait for "VRR probe: ...".
-2. Copy these files from the console (FTP or a file manager):
+1. Copy these files from the console (FTP or a file manager):
 
    | File | What's in it | When to send it |
    | --- | --- | --- |
-   | `/data/vrr-probe.txt` | The probe report | Always |
-   | `/data/ps5-vrr-unlock.txt` | What `vrr-on.elf` did on each run | Always, if it exists |
-   | `/data/vrr-lfcd.txt` | The LFC log of this boot | For LFC problems (flicker, stutter at low fps) |
+   | `/data/ps5-vrr-unlock.txt` | What `vrr-on.elf` did on each run, and your monitor's range where it's known | Always, if it exists |
+   | `/data/vrr-lfcd.txt` | The LFC log of this boot, with the range and display mode each game got | Problems in a game: no VRR, flicker, stutter at low fps |
    | `/data/vrr-lfcd-prev.txt` | The LFC log of the boot before | After a crash. It moves here the next time `vrr-on.elf` runs, so before that it's still `vrr-lfcd.txt` |
+   | `/data/vrr-probe.txt` | The probe report | Only when VRR doesn't turn on, or your firmware isn't supported yet (step 2) |
 
+2. **Only if `vrr-on.elf` says "could not apply" or "not supported yet", or shows no notification:** send `vrr-probe.elf`
+   too. It only reads, so it's safe even with VRR on. Wait for "VRR probe: ...", then copy `/data/vrr-probe.txt`.
 3. [Open an issue](../../issues/new/choose) with the "Not working" form: your firmware, your monitor (model and
    FreeSync range), the connection, what the notifications said, and the files above. You can attach the `.txt` files
    or a zip of them.

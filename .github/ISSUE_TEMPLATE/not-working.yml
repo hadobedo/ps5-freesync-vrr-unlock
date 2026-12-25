@@ -1,11 +1,15 @@
 name: Not working
-description: VRR doesn't turn on, or vrr-on / vrr-probe reports a problem
+description: VRR doesn't turn on, or a game has no VRR, flickers or stutters
 body:
   - type: markdown
     attributes:
       value: |
         Before opening: check the Troubleshooting section of the README.
-        Then send `vrr-probe.elf` (read-only) and copy its report from `/data/vrr-probe.txt`.
+        Then copy the reports from the console's `/data` folder:
+        - `ps5-vrr-unlock.txt`: always, if it exists.
+        - `vrr-lfcd.txt`: for a problem in a game (no VRR, flicker, stutter). After a crash, `vrr-lfcd-prev.txt` too.
+        - `vrr-probe.txt`: only when VRR doesn't turn on or your firmware isn't supported yet. Send `vrr-probe.elf` first (it only reads).
+
         **Don't attach the `/data/vrr-probe/` folder**: it is a copy of Sony's code. Send it only if asked, privately.
   - type: input
     id: firmware
@@ -30,7 +34,7 @@ body:
     id: notification
     attributes:
       label: What the notification said
-      description: After sending vrr-on.elf, and after vrr-probe.elf
+      description: After sending vrr-on.elf, in the game, and after vrr-probe.elf if you sent it
     validations:
       required: true
   - type: textarea
@@ -39,14 +43,18 @@ body:
       label: What happens
       description: Which game, its frame rate, whether the monitor's refresh rate follows it
   - type: textarea
-    id: probe-report
-    attributes:
-      label: /data/vrr-probe.txt
-      render: text
-    validations:
-      required: true
-  - type: textarea
     id: on-report
     attributes:
       label: /data/ps5-vrr-unlock.txt (if there is one)
+      render: text
+  - type: textarea
+    id: lfc-log
+    attributes:
+      label: /data/vrr-lfcd.txt (for a problem in a game)
+      description: If it is too long to paste, attach the file under "What happens" instead
+      render: text
+  - type: textarea
+    id: probe-report
+    attributes:
+      label: /data/vrr-probe.txt (only when VRR doesn't turn on or the firmware isn't supported yet)
       render: text
