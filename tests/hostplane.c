@@ -30,6 +30,10 @@ int main(void)
     plane_pick(&s, 1, h, 4);
     h[2] = 10; h[0] = 60;
     CHECK(plane_pick(&s, 1, h, 4) == 1 && s.lead == 0 && s.lead_s == 1, "a different plane leads: its count starts again");
+    h[0] = 37; h[1] = 36; h[2] = 0;
+    s.lead = -1; s.lead_s = 0;
+    for (int i = 0; i < 5; i++) (void)plane_pick(&s, 1, h, 4);
+    CHECK(plane_pick(&s, 1, h, 4) == 1, "a popup makes the UI flip along with the game (37 to 36): stays on the game");
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails != 0;
 }
