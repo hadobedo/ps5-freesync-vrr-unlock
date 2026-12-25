@@ -4,6 +4,16 @@ What changed in each release. A release's notes on GitHub are its section here, 
 the files below it (`.github/workflows/tests.yml`): write the section before the release is made. v1.3.3 and older:
 see their [release pages](https://github.com/hadobedo/ps5-freesync-vrr-unlock/releases).
 
+## v1.3.8
+
+- **New option: our LFC in GTA 6 on 13.60.** There the console runs its own LFC, and ours used to stay out of it. Create an empty file or folder `/data/ps5-vrr-unlock/lfc-takeover` and ours is used instead, also in a running game. The refresh rate stays much steadier, and frames stutter less below about 40 fps. Delete it and the console's is back. A popup says so both ways. Off without the file. Tested on one 13.60 console with GTA 6 ([#22](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/22))
+- **A popup with the VRR range each game really gets**, for example "VRR in this game: 48-120 Hz.". It also says when 60 Hz output makes the range narrow, or when VRR isn't active ([#20](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/20))
+- **"LFC off" is remembered after a reboot** (`lfc-off`). Send `vrr-on.elf` again while it runs to turn LFC back on. `lfc-even` and `nowatch` now work at once, without a game restart or a reboot ([#19](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/19))
+- **Sending `vrr-on.elf` twice by accident no longer turns LFC off.** A second send within a minute changes nothing ([#17](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/17))
+- The version is in the popup and the logs, for bug reports ([#18](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/18))
+- LFC no longer drops out for about 5 s when a popup is on the screen ([#21](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/21))
+- Lighter on the CPU while the console runs its own LFC: about 50 readings a second instead of about 1,500 ([#16](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/16))
+
 ## v1.3.7
 
 - **LFC should handle uneven frame times better.** When a game's frame time wobbles, LFC now leaves more room for frames that come in a little late, so fewer of them wait an extra refresh. This helps most just below your VRR range (about 48-56 fps on a 48-120 Hz range) and when the frame rate keeps changing, with the same delay as before. If your screen flickers, `lfc-even` still gives every refresh the same length ([#13](https://github.com/hadobedo/ps5-freesync-vrr-unlock/pull/13))

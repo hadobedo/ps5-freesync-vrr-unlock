@@ -86,6 +86,7 @@ The release has two files:
 | VRR: not turned on. unlockfps is set to 60 Hz... | See [GTA VI Unlock FPS](#gta-vi-unlock-fps) |
 | LFC off, also after a reboot. | You sent `vrr-on.elf` again (or made the `lfc-off` switch). VRR stays on. Send it once more to turn LFC back on |
 | LFC on. | LFC is back on |
+| LFC: ours instead of the console's in this game. | The `lfc-takeover` switch works. You also get a popup when the game goes back to the console's LFC |
 | VRR on (...), LFC off. | LFC was turned off earlier and that is remembered. Send `vrr-on.elf` again to turn it back on |
 
 On 4.51 and 13.60, switching monitor, input or cable shows the new range in a popup, for example
@@ -142,6 +143,7 @@ file manager. Their content doesn't matter, only the name. Create the folder too
 | --- | --- | --- |
 | `lfc-even` | LFC style **Even** instead of Window | At once, also in a running game |
 | `lfc-off` | LFC off, VRR stays on. Sending `vrr-on.elf` again makes or deletes this for you | At once |
+| `lfc-takeover` | This LFC also in games where the console runs its own (GTA 6 on 13.60), see [LFC](#lfc-low-frame-rates) | Within a few seconds, also in a running game |
 | `lfc-native` | Uses Sony's own LFC instead of this one, on firmware that has one (13.60 does). On firmware without it, this LFC runs anyway | Next boot (send `vrr-on.elf` after rebooting) |
 | `nowatch` | No popup when you switch monitor, input or cable | At once |
 
