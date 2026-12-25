@@ -13,6 +13,13 @@
  *    there (the launch is over, the measure was announced by FG_MEASURING); an FGNG without it holds the whole time.
  *  - During a frame generation session (its loader runs, or FG_GENERATING) LFC locks only once the low rate has lasted
  *    FG_ENGAGE_S: a pause in generation must not lock the refresh under FGNG's pacing.
+ *  - FGNG hands the flips of a frame (its added ones, then the game's own) to the system in one burst. With the game
+ *    slower than they take at the range's top (30 to 60 under 30 fps, on 48-60 Hz) the first one ends the refresh at
+ *    once and the next one follows it into the surface register sooner than LFC looks again: it counts one flip where
+ *    the screen gets two, 34.5 ms for frames 17.3 ms apart. LFC then went on every few seconds and off again within one
+ *    (101 times in one log). The refreshes tell: in the range the driver set, one ends before MAX only for a flip, and
+ *    a frame time past MAX runs into it. So in a session a low rate counts only with a refresh of full length in the
+ *    last FG_FULL_S. Not over the console's own LFC (takeover.h), which writes MAX itself.
  * LFC_ACTIVE (lfcd.c, its pid in it) is there while LFC is armed for a game: FGNG names it in its black box. */
 #ifndef FGHOLD_H
 #define FGHOLD_H
@@ -23,6 +30,8 @@
 #define FG_FRESH_S 8          /* ... so one older than this is stale */
 #define FGNG_START_HOLD_S 45  /* FGNG's loader seen: LFC off for this long from the game's start */
 #define FG_ENGAGE_S 3.0       /* in a frame generation session: low this long before LFC locks */
+#define FG_FULL_S 0.5         /* ... with a refresh that ran to MAX this recently */
+#define FG_HELD_LOG_S 1.0     /* ... and this long before the log says that LFC waits */
 
 /* age_s: seconds since the folder was last touched (now - mtime), < 0 when it is not there or from the future (the
  * clock went back: a live loader touches it again within FG_TOUCH_S). 1 = the folder holds */
@@ -43,6 +52,13 @@ static inline int fgng_start_hold(int fgng_running, double game_age_s, int gener
 static inline int lfc_may_engage(double low_s, int fg_session)
 {
     return !fg_session || low_s >= FG_ENGAGE_S;
+}
+
+/* full_s: seconds since a refresh last ran to the range's MAX (< 0: none yet); over_console: LFC runs over the console's
+ * own. 1 = a low frame rate read from the flips is one on the screen too */
+static inline int fg_low_real(int fg_session, int over_console, double full_s)
+{
+    return !fg_session || over_console || (full_s >= 0 && full_s < FG_FULL_S);
 }
 
 #endif
