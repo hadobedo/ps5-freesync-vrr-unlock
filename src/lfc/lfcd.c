@@ -519,7 +519,7 @@ static int session(int app)
     unsigned fchg = 0;
     uint32_t fs_mn_lo = ~0u, fs_mn_hi = 0, fs_mx_lo = ~0u, fs_mx_hi = 0;
     double flast = 0, favg = 0;
-    uint64_t fl_used = 0, calm_since = 0, low_since = 0;
+    uint64_t fl_used = 0, calm_since = 0, low_since = 0, full_at = 0; /* full_at: a refresh ran to MAX (fghold.h) */
     int idle = 0, idles = 0, held_logged = 0, timed = 0; /* timed: last_frame_tsc is a refresh's start */
     unsigned pass = 0;
     /* takeover.h: co = LFC runs over the console's own */
@@ -558,6 +558,7 @@ static int session(int app)
             if (fr != last_frame) {
                 const uint32_t lines = ref_lines = rr(R_LAST) >> 16;
                 ref_lo = prev_pass;
+                if (lines + 2 >= bmax) full_at = now;
                 if (timed && fr == last_frame + 1 && lines >= bmin && lines <= bmax + 2) {
                     const double v = (double)(now - last_frame_tsc) / lines;
                     tpl = tpl ? tpl * 0.95 + v * 0.05 : v;
@@ -714,7 +715,7 @@ static int session(int app)
                    FG_ENGAGE_S (fghold.h: a pause in generation must not lock the refresh under it) */
                 uint32_t lo = 0;
                 const uint32_t p = F <= 0 ? 0 : co ? lfc_co_target(F, bmin, bmax, &co_k) : lfc_target(F, bmin, bmax, window, &lo); /* 0: VRR shows F as it is */
-                if (!active && F > 0.92 * bmax && p) {
+                if (!active && F > 0.92 * bmax && p && fg_low_real(g_fg_session, co, full_at ? (double)(now - full_at) / hz : -1)) {
                     if (!low_since) low_since = now;
                     const double low_s = (double)(now - low_since) / hz;
                     if (lfc_may_engage(low_s, g_fg_session)) {
@@ -725,7 +726,7 @@ static int session(int app)
                         fprintf(t, "%s LFC on: plane %d frame %.1f ms (%.1f fps)%s\n", ts(), game, F * tpl * 1000 / hz,
                                 hz / (F * tpl), g_fg_session ? ", frame generation session: low for 3 s" : "");
                         sync_log();
-                    } else if (!held_logged) {
+                    } else if (!held_logged && low_s >= FG_HELD_LOG_S) {
                         held_logged = 1;
                         fprintf(t, "%s LFC held: plane %d frame %.1f ms, frame generation session (waits %.0f s)\n", ts(), game,
                                 F * tpl * 1000 / hz, FG_ENGAGE_S);

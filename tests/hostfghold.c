@@ -20,6 +20,12 @@ int main(void)
     CHECK(lfc_may_engage(0.0, 0) == 1, "no frame generation session: LFC may lock at once");
     CHECK(lfc_may_engage(2.9, 1) == 0, "frame generation session, low for 2.9 s (a pause in generation): held");
     CHECK(lfc_may_engage(FG_ENGAGE_S, 1) == 1, "frame generation session, low for 3 s (generation off): LFC may lock");
+    CHECK(fg_low_real(0, 0, -1) == 1, "no frame generation session: the flips alone tell");
+    CHECK(fg_low_real(1, 0, -1) == 0, "session, no refresh ran to MAX: the flips came in bursts, not a low rate");
+    CHECK(fg_low_real(1, 0, 0.02) == 1, "session, a refresh just ran to MAX: a low rate");
+    CHECK(fg_low_real(1, 0, FG_FULL_S) == 0, "session, the last one that did is FG_FULL_S ago: no more");
+    CHECK(fg_low_real(1, 1, -1) == 1, "session over the console's own LFC (it writes MAX): the flips alone tell");
+    CHECK(FG_HELD_LOG_S < FG_ENGAGE_S, "the log says that LFC waits before it goes on");
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails != 0;
 }
