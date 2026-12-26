@@ -4,6 +4,10 @@ What changed in each release. A release's notes on GitHub are its section here, 
 the files below it (`.github/workflows/tests.yml`): write the section before the release is made. v1.3.3 and older:
 see their [release pages](https://github.com/hadobedo/ps5-freesync-vrr-unlock/releases).
 
+## v1.4.0
+
+- **1440p on firmware 4.51.** `vrr-on.elf` now adds 1440p to the Resolution setting, at 60 and 120 Hz and with HDR. It lasts until you reboot. Firmware 6.00 and newer already has 1440p. If you don't want it, create `/data/ps5-vrr-unlock/no-1440p`. Tested on one 4.51 console with GTA 6 and VRR
+
 ## v1.3.9
 
 - **`lfc-takeover` stays on after a visit to the home screen.** In v1.3.8, going to the home screen could hand GTA 6 back to the console's LFC until the game was restarted. Now ours is back a few seconds after you return to the game, without a popup

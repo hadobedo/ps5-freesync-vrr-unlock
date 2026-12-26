@@ -13,8 +13,9 @@
 #  - when LFC may write the display's range (src/lfc/modeguard.h, tests/hostguard.c).
 #  - unlockfps's fixed 60 Hz setup, which vrr-on refuses (src/lfc/unlockfps.h, tests/hostunlockfps.c).
 #  - which second send of vrr-on.elf turns LFC off or on (src/lfc/resend.h, tests/hostresend.c).
+#  - the 1440p hooks (src/1440p, tests/host1440.c), and that data.h is what gen.py makes from its sources.
 #  - the LFC calculations (tools/lfcsim.c, with target.h) still build and run one case.
-# Needs cc, readelf and objdump (binutils).
+# Needs cc, python3 and binutils (as, ld, objcopy, nm, readelf, objdump), on x86-64.
 #   tests/unit.sh [<elf file>...]
 set -e
 cd "$(dirname "$0")/.."
@@ -68,6 +69,10 @@ ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostunlockfps" tests/hostunlockfps.c
 "$OUT/hostunlockfps" || fail=1
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/hostresend" tests/hostresend.c
 "$OUT/hostresend" || fail=1
+${CC:-cc} -O2 -Wall -Wextra -o "$OUT/host1440" tests/host1440.c
+"$OUT/host1440" || fail=1
+python3 src/1440p/gen.py "$OUT/data.h"
+cmp "$OUT/data.h" src/1440p/data.h || { echo "src/1440p/data.h is old: run src/1440p/gen.py"; fail=1; }
 ${CC:-cc} -O2 -Wall -Wextra -o "$OUT/lfcsim" tools/lfcsim.c -lm
 "$OUT/lfcsim" one 48 120 40 0.03 window || fail=1
 [ "$fail" = 0 ] && echo "PASS" || { echo "FAIL"; exit 1; }
