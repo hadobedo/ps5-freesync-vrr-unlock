@@ -6,7 +6,7 @@ see their [release pages](https://github.com/hadobedo/ps5-freesync-vrr-unlock/re
 
 ## v1.4.0
 
-- **1440p on firmware 4.51.** `vrr-on.elf` now adds 1440p to the Resolution setting, at 60 and 120 Hz and with HDR. It lasts until you reboot. Firmware 6.00 and newer already has 1440p. If you don't want it, create `/data/ps5-vrr-unlock/no-1440p`. Tested on one 4.51 console with GTA 6 and VRR
+- **1440p on firmware 3.00 to 4.51.** `vrr-on.elf` now adds 1440p to the Resolution setting, at 60 and 120 Hz and with HDR. It lasts until you reboot. Only tested on 4.51 so far, please report how it goes on 3.00 to 4.50. If you don't want it, create `/data/ps5-vrr-unlock/no-1440p`
 
 ## v1.3.9
 

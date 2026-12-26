@@ -1,13 +1,18 @@
 /* The 1440p hooks (src/1440p/kernel.s, service.s, as built into data.h) run on this PC with stand-ins for the console's
  * own functions: what each hook changes, that it changes nothing while 1440p isn't picked, and that the menu entry goes
- * only into the function it was made for. x86-64 only. */
+ * only into the function it was made for. Then the finder (src/1440p/find.h) on made-up code. x86-64 only.
+ *   host1440 [<kernel code dump> [<SceSysAvControl code dump, from 0x400000>]]   what the finder says about those */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include "../src/1440p/data.h"
+#include <ctype.h>
+#include <stdarg.h>
+#include "../src/1440p/find.h"
+#define CAVE_AT 0xbfe100u
+static uint32_t sym[S_ALL];
 static unsigned char *k; /* the "kernel" */
 static int bad;
 static void check(int ok, const char *what) { if (!ok) { printf("FAIL: %s\n", what); bad = 1; } }
@@ -22,7 +27,7 @@ static unsigned char *ub;
 static uint32_t us;
 static int f_decrypt(void *b, uint32_t n) { check(b == ub && n == us, "decrypt arguments"); return dec_rc; }
 static int inside(const void *p, size_t n) { return (const unsigned char *)p >= ub && (const unsigned char *)p + n <= ub + us; }
-static int f_copyin(const void *u, void *d, size_t n) { check(inside(u, n) && n <= 64, "read inside the script"); copies++; memcpy(d, u, n); return 0; }
+static int f_copyin(const void *u, void *d, size_t n) { check(inside(u, n), "read inside the script"); copies++; memcpy(d, u, n); return 0; }
 static int f_copyout(const void *s, void *u, size_t n) { check(inside(u, n), "write inside the script"); stores++; memcpy(u, s, n); return 0; }
 static void stub(unsigned long at, uintptr_t f)
 {
@@ -33,7 +38,7 @@ static void stub(unsigned long at, uintptr_t f)
 static unsigned long site(const char *name, int orig)
 {
     for (size_t i = 0; i < sizeof SITES / sizeof SITES[0]; i++)
-        if (!strcmp(SITES[i].name, name)) return orig ? SITES[i].orig : SITES[i].hook;
+        if (!strcmp(SITES[i].name, name)) return orig ? sym[SITES[i].orig] : CAVE_AT + SITES[i].hook;
     abort();
 }
 /* a hook called like the kernel does: rbx and r14 set, and the registers a function must keep are checked */
@@ -57,7 +62,7 @@ static struct regs go(unsigned long at, const void *di, const void *si, uint64_t
 static int tables(unsigned pos)
 {
     int ok = 1;
-    for (int i = 0; i < 4; i++) ok &= !memcmp(k + TABS[i].at, CAVE + pos + TABS[i].pos, TABS[i].n);
+    for (int i = 0; i < 4; i++) ok &= !memcmp(k + sym[TABS[i].at], CAVE + pos + TABS[i].pos, TABS[i].n);
     return ok;
 }
 static int pick(int on) /* what the service sends */
@@ -102,7 +107,7 @@ static void hooks(int on)
         for (uint32_t enc = 0; enc < 3; enc++)
             for (uint32_t d = 0; d < 4; d++) {
                 uint32_t f[0x100] = {enc, d};
-                f[(0x208 + 0x58) / 4] = clk[hz][1];
+                f[(sym[S_FMTTIM] + 0x58) / 4] = clk[hz][1];
                 (void)go(site("link format", 0), f, NULL, 0, 0);
                 check(f[0] == enc && f[1] == (on && hz && enc != 1 && d > 1 ? 1 : d), what);
             }
@@ -117,7 +122,7 @@ static void hooks(int on)
         m[8] = (unsigned char)(0x25 + n * 4 + 8); m[0x22] = (unsigned char)(n * 4 + 4); m[0x24] = (unsigned char)n;
         memcpy(o, m, sizeof m);
         const uint32_t two = 2, zero = 0; /* 12 bit, RGB */
-        memcpy(k + 0x33c5dec, &two, 4); memcpy(k + 0x33c5de8, &zero, 4); memcpy(k + 0x33c5e3c, &zero, 4);
+        memcpy(k + sym[S_DEPTH], &two, 4); memcpy(k + sym[S_COLOUR], &zero, 4); memcpy(k + sym[S_HIGHRATE], &zero, 4);
         check(go(site("chip setup", 0), m, NULL, 0, 0).a == 7, what);
         if (!on) check(!memcmp(m, o, sizeof m), what);
         else {
@@ -125,49 +130,171 @@ static void hooks(int on)
             const unsigned char *p = m + 0x25 + 4 + more;
             check(m[8] == o[8] + more && m[0x22] == o[0x22] + more && m[0x24] == o[0x24] + more / 4, what);
             check(!hz || !memcmp(m + 0x25 + 4, CAVE + CAVE_GEOM, 88), what);
-            check(!memcmp(p, rec[1], 4) && p[7] == (hz ? 5 : 4) && !p[11] && !p[15] && k[0x33c5e3c] == 1, what);
+            check(!memcmp(p, rec[1], 4) && p[7] == (hz ? 5 : 4) && !p[11] && !p[15] && k[sym[S_HIGHRATE]] == 1, what);
         }
     }
     check(!(go(site("pixel clock", 0), (void *)123ul, NULL, 0, 123).a & 0xff), "a clock the kernel refuses");
 }
 
+/* a function of our own instead of Sony's, with its names where Sony's are */
+enum { N = 709 };
+static void own_function(unsigned char *fn, const unsigned char *names)
+{
+    for (int i = 0; i < N; i++) fn[i] = (unsigned char)(i * 7 + 3);
+    memcpy(fn, "function g(e,t){var", 19);
+    for (const uint8_t *l = CAVE + CAVE_NAMES; l[0] | l[1]; l += 2) fn[(l[0] | l[1] << 8) & 0xfff] = names ? names[l[1] >> 4] : 0;
+}
 static void menu(void)
 {
-    enum { N = 709 };
-    const uint32_t *at = (const void *)(CAVE + CAVE_HASH + 8);
-    unsigned char fn[N], *b = malloc(5 << 20);
+    static const unsigned char names[3][6] = {"gudio", "Qabcd", "z$_xy"}; /* in the order of the lists: g u d i o */
+    static const uint32_t at[] = {0, 1, 690, 691, 692, 700, 708, 709, 0x43d00b};
+    unsigned char fn[N], was[N], *b = malloc(5 << 20);
     uint64_t h = 0xcbf29ce484222325ull;
-    for (int i = 0; i < N; i++) { fn[i] = (unsigned char)(i * 7 + 3); h = (h ^ fn[i]) * 0x100000001b3ull; }
-    memcpy(k + CAVE_AT + CAVE_HASH, &h, 8); /* a function of our own instead of Sony's */
+    own_function(fn, NULL);
+    for (int i = 0; i < N; i++) h = (h ^ fn[i]) * 0x100000001b3ull;
+    memcpy(k + CAVE_AT + CAVE_HASH, &h, 8);
     ub = b;
-    for (int v = 0; v < 2; v++) {
+    for (size_t v = 0; v < 3 * (sizeof at / sizeof at[0]); v++) {
+        const uint32_t p = at[v / 3];
+        own_function(fn, names[v % 3]);
         for (int i = -1; i < N; i++) { /* -1 = as it is, else one byte is different */
-            us = at[v] + N;
-            memset(b, 0, us);
-            memcpy(b + at[v], fn, N);
-            if (i >= 0) b[at[v] + (unsigned)i] ^= 1;
+            us = p + N + (uint32_t)(v & 1) * 1000;
+            memset(b, 'f', us);
+            if (p > 2000) memcpy(b + 1000, "function g(e,t){var r=1}", 24); /* one that only starts like it */
+            memcpy(b + p, fn, N);
+            int changed = 0;
+            if (i >= 0) { /* a name used once can be anything, the others would no longer agree */
+                b[p + (unsigned)i] ^= 1;
+                changed = i != 9 && i != 642;
+            }
+            memcpy(was, b + p, N);
             stores = 0;
-            check(!go(site("menu script", 0), b, (void *)(uintptr_t)us, 0, 0).a && stores == (i < 0) &&
-                  (i >= 0 || !memcmp(b + at[v], CAVE + CAVE_MENU, N)), "menu entry only in its own function");
-            if (i >= 0) i += 22;
+            check(!go(site("menu script", 0), b, (void *)(uintptr_t)us, 0, 0).a && stores == !changed, "menu entry only in its own function");
+            if (changed) check(!memcmp(was, b + p, N), "another function stays");
+            else {
+                const unsigned char *n = names[v % 3], *m = CAVE + CAVE_MENU;
+                int same = b[p + 9] == was[9];
+                for (int j = 0; j < N; j++) {
+                    const int name = j > 0 && j < N - 2 && m[j + 1] == '(' && m[j + 2] == ')' && !isalnum(m[j - 1]) && m[j - 1] != '.';
+                    const char *which = name ? strchr("gudio", m[j]) : NULL;
+                    unsigned char want = which ? n[which - "gudio"] : m[j];
+                    if (which && *which == 'o') want = was[642];
+                    if (j != 9) same &= b[p + (unsigned)j] == want;
+                }
+                check(same, "menu entry with the script's own names");
+            }
+            if (i >= 0) i += i < 8 ? 0 : i < 650 && i > 600 ? 0 : 22;
         }
-        memcpy(b + at[v], fn, N);
-        us--; stores = 0;
+        memcpy(b + p, fn, N);
+        us = p + N - 1; stores = 0;
         check(!go(site("menu script", 0), b, (void *)(uintptr_t)us, 0, 0).a && !stores, "script that is too short");
     }
-    dec_rc = 22; copies = stores = 0; us = at[0] + N;
+    us = 0; copies = 0;
+    check(!go(site("menu script", 0), b, NULL, 0, 0).a && !copies, "empty script");
+    dec_rc = 22; stores = 0; us = 1000;
     check(go(site("menu script", 0), b, (void *)(uintptr_t)us, 0, 0).a == 22 && !copies && !stores, "failed decryption passed on");
     free(b);
 }
 
-int main(void)
+/* ---- the finder ---- */
+static int talk;
+static void out(const char *fmt, ...)
 {
+    va_list a;
+    va_start(a, fmt);
+    if (talk) vprintf(fmt, a);
+    va_end(a);
+}
+static void finder(void)
+{
+    enum { SIZE = 0x20000, A = 0x1234, B = 0x9876, F = 0x15555 };
+    static uint8_t b[SIZE];
+    uint32_t s[4], seed = 1;
+    for (int i = 0; i < SIZE; i++) { seed = seed * 1103515245u + 12345u; b[i] = (uint8_t)(seed >> 16); }
+    memset(b + SIZE - 0x1000, 0x90, 0x1000);
+    /* two pieces that both call F; the first also has a number */
+    call_to(A + 20, F, b + A + 20); call_to(B + 8, F, b + B + 8);
+    struct print p[2] = {{"a", 40, 0, get64(b + A), 0, 2, {21, 30}, 3, {{G_AT, 0, 20}, {G_TO, 1, 21}, {G_NUM, 2, 30}}},
+                         {"b", 30, 14, get64(b + B + 14), 0, 1, {9}, 2, {{G_AT, 3, 0}, {G_TO, 1, 9}}}};
+    const uint32_t at[2] = {A, B}, number = 0x160;
+    memcpy(b + A + 30, &number, 4);
+    for (int n = 0; n < 2; n++) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < p[n].n; i++) {
+            int hole = 0;
+            for (int j = 0; j < p[n].nholes; j++) hole |= i >= p[n].hole[j] && i < p[n].hole[j] + 4u;
+            h = (h ^ (hole ? 0 : b[at[n] + i])) * 0x100000001b3ull;
+        }
+        p[n].hash = h;
+    }
+#define FIND (memset(s, 0, sizeof s), find_prints(p, 2, b, SIZE, 0x400000, s, out))
+    check(!FIND && s[0] == 0x400000 + A + 20 && s[1] == 0x400000 + F && s[2] == number && s[3] == 0x400000 + B, "pieces found");
+    b[A + 25] ^= 1; check(FIND == 1, "a changed piece"); b[A + 25] ^= 1;
+    b[A + 21] ^= 1; check(FIND == 1, "pieces that call different functions"); b[A + 21] ^= 1;
+    uint8_t save[40];
+    memcpy(save, b + 0x3000, 40); memcpy(b + 0x3000, b + A, 40); check(FIND == 1, "a piece that is there twice"); memcpy(b + 0x3000, save, 40);
+    check(!FIND, "all back");
+    memcpy(b + SIZE - 40, b + A, 39); check(!FIND, "a cut off piece at the end");
+    memset(b + SIZE - 40, 0x90, 40);
+    check(find_room(b, SIZE, 0xe00, 0x100) == SIZE - 0xf00 && !find_room(b, SIZE, 0x1000, 0x100), "room at the end");
+    b[SIZE - 1] = 0xc3; check(!find_room(b, SIZE, 16, 16), "no filler at the end");
+    uint32_t none[S_ALL] = {0}, room;
+    check(kernel_syms(b, SIZE, none, &room, out) == COUNT(KPRINTS), "code that isn't a kernel");
+    /* our service code is recognised, but only while it is used */
+    static uint8_t c[0x8000];
+    const uint32_t us = 0x401000 + 0x6000, res = 0x401000 + 0x500;
+    uint32_t v[S_ALL];
+    for (int i = 0; i < S_ALL; i++) v[i] = 0x402000;
+    v[S_BASE_END] = res + EDITS[0].n;
+    memcpy(c + 0x6000, SERVICE, sizeof SERVICE);
+    relocate(c + 0x6000, us, SERVICE_RELOC, COUNT(SERVICE_RELOC), v);
+    check(!service_is_on(c, sizeof c, 0x401000), "service code that isn't used");
+    jump_to(c + 0x500, EDITS[0].n, res, us + EDITS[0].to);
+    check(service_is_on(c, sizeof c, 0x401000), "service code that is on");
+}
+static uint8_t *file(const char *name, size_t max, size_t *n)
+{
+    FILE *f = fopen(name, "rb");
+    uint8_t *b = calloc(1, max);
+    if (!f || !b) { perror(name); exit(1); }
+    *n = fread(b, 1, max, f);
+    fclose(f);
+    return b;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) {
+        size_t n;
+        uint32_t s[S_ALL] = {0}, room = 0;
+        static const uint8_t none[512];
+        talk = 1;
+        uint8_t *b = file(argv[1], 0xc00000, &n);
+        int no = kernel_syms(b, n, s, &room, out);
+        printf("kernel: %s, room at %#x\n", no ? "NOT known" : "everything found", room);
+        if (argc > 2) {
+            b = file(argv[2], 0x1000000, &n);
+            const int bad_s = service_syms(b, n, 0x400000, 0x538000, none, sizeof none, s, &room, out);
+            printf("service: %s, room at %#x\n", bad_s ? "NOT known" : "everything found", room);
+            no += bad_s;
+        }
+        for (int i = 0; i < S_ALL; i++) printf("%#x%s", s[i], i + 1 < S_ALL ? " " : "\n");
+        return !!no;
+    }
     k = mmap(NULL, 0x4000000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (k == MAP_FAILED) { perror("mmap"); return 1; }
+    /* made-up places for everything the hooks use */
+    static const struct { int s; uint32_t at; } where[] = {
+        {S_SEND, 0x9a1000}, {S_PCLKCHK, 0x611000}, {S_VALID, 0x2a8000}, {S_REQCOPY, 0x2ab000}, {S_DPCHK, 0xb95000}, {S_DECRYPT, 0x2be000},
+        {S_COPYIN, 0x26f000}, {S_COPYOUT, 0x26e000}, {S_DEPTH, 0x33c5000}, {S_COLOUR, 0x33c5100}, {S_HIGHRATE, 0x33c5200}, {S_FMTTIM, 0x240},
+        {S_ENT8, 0x1290000}, {S_ENT46, 0x1291000}, {S_START8, 0x1430000}, {S_START46, 0x1430100}};
+    for (size_t i = 0; i < sizeof where / sizeof where[0]; i++) sym[where[i].s] = where[i].at;
     memcpy(k + CAVE_AT, CAVE, sizeof CAVE);
+    for (int i = 0; i < COUNT(CAVE_RELOC); i++) check(sym[CAVE_RELOC[i].sym] != 0, "an address the hooks need");
+    relocate(k + CAVE_AT, CAVE_AT, CAVE_RELOC, COUNT(CAVE_RELOC), sym);
     for (int i = 0; i < 4; i++) {
-        const uint64_t a = (uint64_t)(uintptr_t)(k + TABS[i].at);
-        memcpy(k + TABS[i].at, CAVE + CAVE_OFF + TABS[i].pos, TABS[i].n);
+        const uint64_t a = (uint64_t)(uintptr_t)(k + sym[TABS[i].at]);
+        memcpy(k + sym[TABS[i].at], CAVE + CAVE_OFF + TABS[i].pos, TABS[i].n);
         memcpy(k + CAVE_AT + CAVE_VAR + 8 + i * 8, &a, 8);
     }
     stub(site("chip setup", 1), (uintptr_t)f_send);
@@ -176,22 +303,15 @@ int main(void)
     stub(site("mode request", 1), (uintptr_t)f_copy);
     stub(site("link format", 1), (uintptr_t)f_fmt);
     stub(site("menu script", 1), (uintptr_t)f_decrypt);
-    stub(0x26f720, (uintptr_t)f_copyin);
-    stub(0x26f670, (uintptr_t)f_copyout);
+    stub(sym[S_COPYIN], (uintptr_t)f_copyin);
+    stub(sym[S_COPYOUT], (uintptr_t)f_copyout);
     hooks(0);
     check(pick(1), "1440p on"); check(pick(1), "on again");
     hooks(1);
     check(pick(0), "1440p off"); check(pick(0), "off again");
     hooks(0);
     menu();
-    /* the service: each edit is a jump into our code, and only what it replaces is changed */
-    for (size_t i = 0; i < sizeof EDITS / sizeof EDITS[0]; i++) {
-        int32_t d;
-        memcpy(&d, EDITS[i].want + 1, 4);
-        const long to = (long)EDITS[i].at + 5 + d;
-        check(EDITS[i].want[0] == 0xe9 && to >= SERVICE_AT && to < SERVICE_AT + (long)sizeof SERVICE, EDITS[i].name);
-        for (unsigned j = 5; j < EDITS[i].n; j++) check(EDITS[i].want[j] == 0x90, EDITS[i].name);
-    }
+    finder();
     puts(bad ? "1440p hooks: FAILED" : "1440p hooks: ok");
     return bad;
 }

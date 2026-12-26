@@ -1,8 +1,9 @@
-# kernel.s - 1440p60 and 1440p120 in the 4.51 kernel, and the 1440p entry in the Settings menu.
+# kernel.s - 1440p60 and 1440p120 in the kernel of firmware 3.00 to 4.51, and the 1440p entry in the Settings menu.
 # The kernel has no 1440p mode. While the switch ON is set, its two 1080p modes (59.94 and 119.88 Hz) are run with
 # 1440p's timing, clock and HDMI chip setup instead, and Sony's 1080p modes are untouched while it is 0.
-# These hooks go into the padding at the end of the kernel's code (ktext + 0xbfe100), each one in front of a function
-# the kernel calls anyway (SITES in gen.py). gen.py assembles this file; the names in capitals come from there.
+# These hooks go into the padding at the end of the kernel's code, each one in front of a function the kernel calls
+# anyway (SITES in gen.py). gen.py assembles this file. The names in capitals that aren't set here are the kernel's own
+# functions and variables: find.h finds them on the console and fills them in.
 .intel_syntax noprefix
 .text
 .set GEOMLEN, 88
@@ -11,8 +12,7 @@
 .set Q60,  2414577          # Sony's 1440p59.94 / 119.88 clocks
 .set Q120, 4972627
 .set MAGIC, 0xb1440a
-.set PCLKRET, 0x611b90
-.set PCLKDONE, 0x611be7
+.set PCLKDONE, 0x57         # from after the call of h_pclk to where that ioctl ends as done
 .set MENULEN, 709
 
 # instead of the ICC send of the HDMI chip's basic video setup: rdi = message, rsi = reply buffer
@@ -230,7 +230,7 @@ h_pclk:
     pop   rbx
     pop   rdi
     mov   dword ptr [rip + ON], edi
-7:  add   qword ptr [rsp], PCLKDONE - PCLKRET
+7:  add   qword ptr [rsp], PCLKDONE
     ret
 
 # instead of the check of a timing entry AvControl sent (rdi): checked first, then replaced by the kernel's own entry
@@ -277,12 +277,12 @@ h_link:
 3:  mov   al, 1
     ret
 
-# instead of the check of the link's pixel format (rdi); the timing just checked is at rdi + 0x208 in the caller's frame
+# instead of the check of the link's pixel format (rdi); the timing just checked is FMTTIM bytes on in the caller's frame
 .globl h_fmt
 h_fmt:
     cmp   dword ptr [rip + ON], 0
     je    DPCHK
-    cmp   dword ptr [rdi + 0x208 + 0x58], Q120
+    cmp   dword ptr [rdi + FMTTIM + 0x58], Q120
     jne   DPCHK
     cmp   dword ptr [rdi], 1               # 4:2:2
     je    DPCHK
@@ -290,6 +290,7 @@ h_fmt:
     jbe   DPCHK
     mov   dword ptr [rdi + 4], 1           # 8 bit
     jmp   DPCHK
+
 # instead of the menu script decryption: rdi = the caller's buffer, esi = its size. The PS5 decrypts Settings' own
 # script each time Settings opens. Its function that builds the Resolution list, known by its hash, is swapped right
 # there for ours (menu.js), which has the same length and adds 1440p. In memory only.
@@ -301,60 +302,116 @@ h_menu:
     push  r13
     push  r14
     push  r15
-    sub   rsp, 72
+    sub   rsp, 712                         # MENULEN and a bit
     mov   r12, rdi
     mov   r13d, esi
     call  DECRYPT
     test  eax, eax
     jnz   9f
-    lea   rbx, [rip + MENUAT]
-1:  mov   ebp, dword ptr [rbx]             # where it is in each known version of Settings, 0 = end
-    test  ebp, ebp
-    jz    8f
-    add   rbx, 4
-    lea   eax, [rbp + MENULEN]
-    cmp   eax, r13d
-    ja    1b
-    add   rbp, r12
-    xor   r14d, r14d
-    movabs r15, 0xcbf29ce484222325         # FNV-1a, 64 bit
-2:  mov   edx, MENULEN
-    sub   edx, r14d
-    jz    5f
-    cmp   edx, 64
-    jbe   3f
-    mov   edx, 64
-3:  lea   rdi, [rbp + r14]
-    mov   rsi, rsp
-    add   r14d, edx
-    mov   dword ptr [rsp + 64], edx
-    call  COPYIN
+    xor   ebp, ebp                         # how far we are
+1:  mov   edx, r13d
+    sub   edx, ebp
+    cmp   edx, MENULEN
+    jb    8f
+    mov   edx, MENULEN
+    call  50f
+    jnz   8f
+    movabs r8, 0x6e6f6974636e7566          # "function"
+    movabs r9, 0x61767b29742c6528          # "(e,t){va"
+    xor   ebx, ebx
+2:  cmp   qword ptr [rsp + rbx], r8
+    je    4f
+3:  inc   ebx
+    cmp   ebx, MENULEN - 18
+    jbe   2b
+    add   ebp, ebx
+    jmp   1b
+4:  cmp   byte ptr [rsp + rbx + 8], 0x20
+    jne   3b
+    cmp   qword ptr [rsp + rbx + 10], r9
+    jne   3b
+    add   ebp, ebx                         # one that starts like it: all of it
+    mov   edx, r13d
+    sub   edx, ebp
+    cmp   edx, MENULEN
+    jb    8f
+    mov   edx, MENULEN
+    call  50f
+    jnz   8f
+# the one-letter names it has for itself and for the modules it uses can differ between versions of Settings: r15 = them
+    xor   r15d, r15d
+    lea   rsi, [rip + MENUOLDNAMES]
+5:  movzx eax, word ptr [rsi]
+    add   rsi, 2
     test  eax, eax
-    jnz   1b
+    jz    6f
+    mov   ecx, eax
+    shr   ecx, 12
+    shl   ecx, 3
+    and   eax, 0xfff
+    movzx edx, byte ptr [rsp + rax]
+    mov   byte ptr [rsp + rax], 0
+    mov   rax, r15
+    shr   rax, cl
+    and   eax, 0xff
+    jnz   51f
+    shl   rdx, cl
+    or    r15, rdx
+    jmp   5b
+51: cmp   eax, edx                         # one name for two modules: something else
+    je    5b
+    jmp   7f
+6:  movabs rax, 0xcbf29ce484222325         # FNV-1a, 64 bit
     movabs r8, 0x100000001b3
     xor   ecx, ecx
-4:  movzx eax, byte ptr [rsp + rcx]
-    xor   r15, rax
-    imul  r15, r8
+61: movzx edx, byte ptr [rsp + rcx]
+    xor   rax, rdx
+    imul  rax, r8
     inc   ecx
-    cmp   ecx, dword ptr [rsp + 64]
-    jb    4b
-    jmp   2b
-5:  cmp   r15, qword ptr [rip + MENUHASH]
-    jne   1b
-    lea   rdi, [rip + MENUNEW]
-    mov   rsi, rbp
+    cmp   ecx, MENULEN
+    jb    61b
+    cmp   rax, qword ptr [rip + MENUHASH]
+    je    62f
+7:  inc   ebp
+    jmp   1b
+62: cld
+    lea   rsi, [rip + MENUNEW]
+    mov   rdi, rsp
+    mov   ecx, MENULEN
+    rep movsb
+    lea   rsi, [rip + MENUNEWNAMES]
+63: movzx eax, word ptr [rsi]
+    add   rsi, 2
+    test  eax, eax
+    jz    64f
+    mov   ecx, eax
+    shr   ecx, 12
+    shl   ecx, 3
+    and   eax, 0xfff
+    mov   rdx, r15
+    shr   rdx, cl
+    mov   byte ptr [rsp + rax], dl
+    jmp   63b
+64: mov   rdi, rsp
+    lea   rsi, [r12 + rbp]
     mov   edx, MENULEN
     call  COPYOUT
     lock inc dword ptr [rip + ON + 4]      # how many times, to look up when something is wrong
 8:  xor   eax, eax
-9:  add   rsp, 72
+9:  add   rsp, 712
     pop   r15
     pop   r14
     pop   r13
     pop   r12
     pop   rbx
     pop   rbp
+    ret
+50: lea   rdi, [r12 + rbp]                 # reads edx bytes of the script from there; not zero = failed
+    lea   rsi, [rsp + 8]
+    sub   rsp, 8
+    call  COPYIN
+    add   rsp, 8
+    test  eax, eax
     ret
 .balign 16, 0xcc
 .globl geom
@@ -385,17 +442,16 @@ TON:
     .long 81
 .balign 8, 0xcc
 .globl MENUHASH, MENUNEW
-MENUHASH: .quad 0xcd65f7c08615c507      # of Sony's function
-MENUAT: .long 0x43d00b, 0x43cb41, 0      # in 4.51's Settings update, in 4.51's built-in Settings
+MENUHASH: .quad MENUHASHVALUE             # of Sony's function, with 0 for the names
 MENUNEW: .incbin "menu.bin"
 .if (. - MENUNEW) != MENULEN
 .error "menu length"
 .endif
+.balign 2, 0xcc
+.include "names.inc"
 .balign 64, 0xcc
 .globl var
 var:
 ON: .long 0
     .long 0
 PTAB: .quad 0, 0, 0, 0          # filled in when it is put in
-.globl cave_end
-cave_end:

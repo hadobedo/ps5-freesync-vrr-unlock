@@ -1,12 +1,11 @@
-/* unlock.h - makes the kernel's code writable on firmware 4.51, in memory only.
+/* unlock.h - makes the kernel's code writable on firmware 3.00 to 4.51, in memory only.
  *
  * The console's hypervisor keeps kernel code read-only. The way past it is ps5-linux's (source/hv_defeat_0304.c, GPL-3.0,
  * https://github.com/ps5-linux/ps5-linux-loader), which uses cragson's work (https://github.com/cragson/ps5-hen):
  *  1. open the protected memory ranges (TMR) that cover the hypervisor's per-core state (VMCB);
  *  2. switch nested paging off in each VMCB, written by the IOMMU, and make every core reload it (vmmcall);
  *  3. clear the execute-only bit and allow writes in the kernel's page tables.
- * unlock_end() then allows writes in the nested page tables and switches nested paging back on: left off, the console
- * froze in our tests.
+ *  4. allow writes in the nested page tables and switch nested paging back on: left off, the console froze in our tests.
  *
  * The IOMMU command ring belongs to another processor of the console (A53), which keeps its own write position. So every
  * batch here is exactly one lap of the ring, filled up with commands that do nothing, and ends where it started. Moving
@@ -26,13 +25,18 @@
 /* a line in vrr-on's log, on the drive before the next step: a panic still leaves how far it got */
 #define step(...) do { say(__VA_ARGS__); say_sync(); } while (0)
 
-/* 4.51, from the start of the kernel's code */
-#define KDATA_OFFSET   0xc00000UL
-#define OFF_DMPML4I    0x3e57d00UL
-#define OFF_DMPDPI     0x3e57d04UL
-#define OFF_PMAP_STORE 0x3e57a78UL
-#define OFF_IOMMU_SC   0x33c7680UL
-#define VMCB_PA        0x62a05000UL
+/* what differs between firmware versions (from ps5-linux): the first core's VMCB in memory, and the kernel's pointer to
+ * its IOMMU data, from the start of the kernel's code */
+static const struct unlock { uint16_t from, to; uint64_t vmcb, iommu; } UNLOCK[] = {
+    {0x0300, 0x0321, 0x6290b000, 0x33175e0}, {0x0400, 0x0451, 0x62a05000, 0x33c7680}};
+static const uint16_t UNLOCK_FW[] = {0x0300, 0x0310, 0x0320, 0x0321, 0x0400, 0x0402, 0x0403, 0x0450, 0x0451};
+static const struct unlock *unlock_for(uint16_t fw)
+{
+    for (size_t i = 0; i < sizeof UNLOCK_FW / sizeof UNLOCK_FW[0]; i++)
+        for (size_t j = 0; UNLOCK_FW[i] == fw && j < sizeof UNLOCK / sizeof UNLOCK[0]; j++)
+            if (fw >= UNLOCK[j].from && fw <= UNLOCK[j].to) return &UNLOCK[j];
+    return NULL;
+}
 #define VMCB_STRIDE    0x3000UL
 #define VMCB_NP        0x90 /* nested paging and its like: 9 when on */
 #define VMCB_NCR3      0xb0
@@ -56,8 +60,9 @@
 #define PTE_XO   (1UL << 58)
 #define PTE_NX   (1UL << 63)
 #define PTE_ADDR 0x000ffffffffff000UL
+#define PA_END   (1UL << 36) /* no memory address is above this */
 
-static uint64_t ktext, dmap_base, tmr_base, ring_mmio, ring_mem, ring_pos;
+static uint64_t ktext, kdata, vmcb_pa, pml4, dmap_base, tmr_base, ring_mmio, ring_mem, ring_pos;
 static int ring_ok = 1, ring_cmds; /* 0 = the ring is not where it was: only a reboot helps */
 
 static uint64_t k64(uint64_t a) { uint64_t v = 0; (void)kernel_copyout((intptr_t)a, &v, 8); return v; }
@@ -96,7 +101,7 @@ static int nested_paging(uint64_t v)
     const uint64_t start = ring_pos = k64(ring_mmio + RING_TAIL);
     if (k64(ring_mmio + RING_HEAD) != start || start > RING_MASK || start % RING_CMD) { step("  IOMMU ring busy\n"); if (ring_cmds) ring_ok = 0; return 0; }
     for (int i = 0; i < RING_SLOTS && ring_ok; i++) {
-        const uint64_t pa = VMCB_PA + (uint64_t)i * VMCB_STRIDE + VMCB_NP;
+        const uint64_t pa = vmcb_pa + (uint64_t)i * VMCB_STRIDE + VMCB_NP;
         const uint32_t store[4] = {(uint32_t)pa | 5, (uint32_t)(pa >> 32) | 0x10000000, (uint32_t)v, (uint32_t)(v >> 32)};
         ring_send(i < N_CORES ? store : nothing);
     }
@@ -119,12 +124,10 @@ static void reload_vmcbs(void)
 }
 
 /* ---- the kernel's page tables ---- */
-static uint64_t pml4(void) { return k64(ktext + OFF_PMAP_STORE + 0x20); }
 /* the entry that maps va and its size, *at = where the entry is. 0 = not mapped */
 static uint64_t leaf(uint64_t va, uint64_t *at, uint64_t *size)
 {
-    uint64_t table = pml4();
-    if (!in_kernel(table)) return 0;
+    uint64_t table = pml4;
     for (int shift = 39;; shift -= 9) {
         const uint64_t a = table + ((va >> shift) & 0x1ff) * 8, e = k64(a);
         if (!(e & PTE_P)) return 0;
@@ -163,8 +166,8 @@ static int open_entry(uint64_t at, uint64_t e)
 static int open_text(void)
 {
     int n = 0;
-    for (uint64_t va = ktext & ~0x1fffffUL; va < ktext + KDATA_OFFSET; va += 0x200000) {
-        uint64_t table = pml4();
+    for (uint64_t va = ktext & ~0x1fffffUL; va < kdata; va += 0x200000) {
+        uint64_t table = pml4;
         for (int shift = 39; shift >= 21; shift -= 9) {
             const uint64_t a = table + ((va >> shift) & 0x1ff) * 8, e = k64(a);
             if (!(e & PTE_P)) { table = 0; break; }
@@ -210,16 +213,30 @@ static int open_nested(int level, uint64_t pa)
     return n;
 }
 
-/* 1 = kernel code can be written now; unlock_end() must follow. 0 = nothing was changed that matters, unless !ring_ok */
-static int unlock_begin(void)
+/* the kernel's page tables and where it has all memory mapped. 0 = not as expected */
+static int find_dmap(void)
+{
+    const uint64_t proc = (uint64_t)kernel_get_proc(0), vm = in_kernel(proc) ? k64(proc + (uint64_t)KERNEL_OFFSET_PROC_P_VMSPACE) : 0;
+    const uint64_t pmap = in_kernel(vm) ? k64(vm + (uint64_t)KERNEL_OFFSET_VMSPACE_VM_PMAP) : 0;
+    if (!in_kernel(pmap)) return 0;
+    pml4 = k64(pmap + 0x20);
+    const uint64_t cr3 = k64(pmap + 0x28);
+    dmap_base = pml4 - cr3;
+    if (!in_kernel(pml4) || !cr3 || cr3 >= PA_END || cr3 & 0xfff || !in_kernel(dmap_base) || dmap_base & 0x3fffffff) return 0;
+    const uint64_t pa = kextract(kdata);
+    return pa && pa < PA_END && k64(dmap(pa)) == k64(kdata);
+}
+/* 1 = kernel code can be written now. 0 = nothing was changed that matters, unless !ring_ok */
+static int unlock(const struct unlock *u)
 {
     static const int cfg[] = {5, 16, 17, 18};
-    dmap_base = 0xffff800000000000UL | (uint64_t)k32(ktext + OFF_DMPML4I) << 39 | (uint64_t)k32(ktext + OFF_DMPDPI) << 30;
-    const uint64_t sc = k64(ktext + OFF_IOMMU_SC);
+    if (!find_dmap()) { step("  page tables not as expected\n"); return 0; }
+    const uint64_t sc = k64(ktext + u->iommu);
     if (!in_kernel(sc)) { step("  no IOMMU\n"); return 0; }
     ring_mmio = k64(sc + 0x40);
     ring_mem = k64(sc + 0x78);
-    if (!in_kernel(ring_mmio) || !in_kernel(ring_mem) || !in_kernel(pml4())) { step("  unexpected addresses\n"); return 0; }
+    if (!in_kernel(ring_mmio) || !in_kernel(ring_mem)) { step("  unexpected addresses\n"); return 0; }
+    vmcb_pa = u->vmcb;
     pin(0);
     tmr_base = dmap(TMR_PA);
     for (int i = 0; i < 4; i++) {
@@ -231,13 +248,11 @@ static int unlock_begin(void)
     reload_vmcbs();
     step("  %d page table entries opened\n", open_text());
     if (!flush_all()) step("  flush failed\n"); /* kernel_on() checks what can be written */
-    return 1;
-}
-static void unlock_end(void)
-{
-    const uint64_t ncr3 = k64(dmap(VMCB_PA + VMCB_NCR3)) & PTE_ADDR;
-    if (ncr3) step("  %d nested entries opened\n", open_nested(0, ncr3));
-    (void)nested_paging(9);
+    const uint64_t ncr3 = k64(dmap(vmcb_pa + VMCB_NCR3)) & PTE_ADDR;
+    if (!ncr3 || ncr3 >= PA_END) { step("  the nested page tables are not where expected\n"); return ring_ok = 0; }
+    step("  %d nested entries opened\n", open_nested(0, ncr3));
+    const int ok = nested_paging(9);
     reload_vmcbs();
+    return ok;
 }
 #endif
