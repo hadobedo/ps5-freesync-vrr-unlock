@@ -6,6 +6,7 @@
  *    found is kept in STATE so it can be recognised and undone later (the patch hides the key id it was found by).
  * Settings forced to 2: v_vrr on firmware before 5.02 (no VRR setting), v_vrr_monitor_type from 5.02 (the VRR
  * setting exists, but FreeSync monitors need monitor type 2).
+ * On 3.00 to 4.51, vrr-on also adds 1440p to the Resolution setting (src/1440p).
  * Turning it off is a reboot. VRR_MODE 1 on, 2 probe (writes nothing to the console's memory: reports what the finders and the profile
  * see, for a firmware that is not supported yet). Every write is refused unless the bytes/values there are exactly
  * the expected ones. Report: /data/ps5-vrr-unlock.txt (on), /data/vrr-probe.txt + /data/vrr-probe/ (probe). */
@@ -30,6 +31,9 @@
 #include "version.h"
 #include "lfc/lfcd.h"
 #include "lfc/unlockfps.h"
+#if VRR_MODE == 1
+#include "1440p/1440p.h"
+#endif
 
 int probe_dump(pid_t pid); /* probe.c */
 
@@ -55,6 +59,13 @@ void say(const char *fmt, ...)
         va_start(a, fmt);
         vfprintf(g_out, fmt, a);
         va_end(a);
+    }
+}
+void say_sync(void)
+{
+    if (g_out) {
+        fflush(g_out);
+        fsync(fileno(g_out));
     }
 }
 /* one write per line, not one per say() call (hx() and probe.c's hexdump() call it once per byte); a hard crash can
@@ -427,10 +438,10 @@ static void proc_name(pid_t p, char *buf, size_t n)
     if (!sysctl(mib, 4, kp, &len, NULL, 0) && len >= 0x1bf + 20)
         snprintf(buf, n, "%.19s", (const char *)kp + 0x1bf);
 }
-/* 1 when an earlier watcher (a live process of our name, pid in WATCHPID) still runs */
-static int watcher_running(void)
+/* 1 when an earlier watcher (a live process of our name, pid in the file) still runs */
+static int watcher_running(const char *file)
 {
-    FILE *f = fopen(WATCHPID, "r");
+    FILE *f = fopen(file, "r");
     int pid = 0;
     if (!f)
         return 0;
@@ -444,6 +455,15 @@ static int watcher_running(void)
     proc_name(pid, it, sizeof it);
     return it[0] && !strcmp(me, it);
 }
+static void watcher_is_me(const char *file)
+{
+    mkdir(STATEDIR, 0755);
+    FILE *f = fopen(file, "w");
+    if (f) {
+        fprintf(f, "%d\n", getpid());
+        fclose(f);
+    }
+}
 /* let the sender's connection close: the payload keeps running */
 static void detach(void)
 {
@@ -455,21 +475,64 @@ static void detach(void)
             close(nul);
     }
 }
+/* 1440p in the Resolution setting (src/1440p, firmware 3.00 to 4.51), unless /data/ps5-vrr-unlock/no-1440p is there. Never
+ * while a game runs: then it waits for the game to be closed (resident). Returns the popup's line about it: "" on firmware
+ * this isn't for, where it does nothing at all */
+#define NO1440 STATEDIR "/no-1440p"
+static int w_1440; /* seconds left until 1440p is added, 0 = nothing to do */
+#if VRR_MODE == 1
+int sceSystemServiceGetAppIdOfRunningBigApp(void);
+#define WAIT1440 STATEDIR "/1440p.pid" /* the vrr-on that waits, one is enough */
+#define WAIT1440_S 10 /* seconds without a game */
+static const char *add_1440(uint16_t fw)
+{
+    static vr_region rg[256];
+    if (!res1440_fw(fw))
+        return "";
+    if (!access(NO1440, F_OK)) {
+        say("  1440p: off (" NO1440 ")\n");
+        return "";
+    }
+    if (sceSystemServiceGetAppIdOfRunningBigApp() > 0) {
+        say("  1440p: a game is running, waiting for it to be closed\n");
+        if (!watcher_running(WAIT1440)) {
+            watcher_is_me(WAIT1440);
+            w_1440 = WAIT1440_S;
+        }
+        return "1440p comes when you close the game.\n";
+    }
+    switch (res1440_on(fw, g_pid, rg, regions(rg, 256))) {
+    case RES1440_ON: return "1440p is in the Resolution list.\n";
+    case RES1440_REBOOT: return "1440p went wrong: restart the PS5 before you start a game.\n";
+    default: return "1440p could not be added.\n";
+    }
+}
+static void wait_1440(void)
+{
+    if (!w_1440)
+        return;
+    if (sceSystemServiceGetAppIdOfRunningBigApp() > 0)
+        w_1440 = WAIT1440_S;
+    else if (!--w_1440) {
+        const char *res = add_1440(kernel_get_fw_version() >> 16);
+        if (res[0])
+            notify("%s", res);
+    }
+}
+#else
+static const char *add_1440(uint16_t fw) { (void)fw; return ""; }
+static void wait_1440(void) {}
+#endif
 static uint64_t w_sink;
 static uint8_t w_shown[MON_LEN], w_last[MON_LEN];
 /* 1 = this payload is the display watcher (watch_tick once a second from now on) */
 static int watch_start(uint64_t sink, const uint8_t first[MON_LEN])
 {
-    if (watcher_running()) {
+    if (watcher_running(WATCHPID)) {
         say("  display watch: already running\n");
         return 0;
     }
-    mkdir(STATEDIR, 0755);
-    FILE *pf = fopen(WATCHPID, "w");
-    if (pf) {
-        fprintf(pf, "%d\n", getpid());
-        fclose(pf);
-    }
+    watcher_is_me(WATCHPID);
     char me[24];
     proc_name(getpid(), me, sizeof me);
     say("  display watch: on (pid %d, %s)\n", getpid(), me);
@@ -515,17 +578,27 @@ static int lfc_begin(void)
                                 : "register check failed, not running");
     return !lrc;
 }
-/* stays resident: LFC and the display watch, in one loop (either may be off) */
+/* once a second while resident; 0 = nothing left to do */
+static int w_on; /* the display watch */
+static int tick(void)
+{
+    wait_1440();
+    w_on = w_on && watch_tick();
+    return w_on || w_1440;
+}
+/* stays resident: LFC, the display watch and the wait for 1440p, in one loop (any may be off) */
 static void resident(int lfc, int watching)
 {
-    if (lfc || watching)
+    w_on = watching;
+    int left = w_on || w_1440;
+    if (lfc || left)
         detach();
     if (lfc)
-        lfc_run(watching ? watch_tick : NULL);
+        lfc_run(left ? tick : NULL);
     else
-        while (watching) {
+        while (left) {
             sleep(1);
-            watching = watch_tick();
+            left = tick();
         }
 }
 
@@ -646,9 +719,11 @@ int main(void)
         mon = monitor(pf->sink);
     const int fs = mon.fs, hdmi = mon.hdmi;
     if (fs == 0 && hdmi == 0) {
-        say("  this display reports no VRR, NOTHING written\n");
-        notify("VRR: this display reports no FreeSync or HDMI 2.1 VRR.\nTurn FreeSync on in the monitor's own menu and try again. "
-               "Nothing changed.");
+        say("  this display reports no VRR, NOTHING written for it\n");
+        const char *res = add_1440(fw); /* 1440p doesn't need VRR */
+        notify("VRR: this display reports no FreeSync or HDMI 2.1 VRR.\nTurn FreeSync on in the monitor's own menu and try again.%s%s",
+               res[0] ? "\n" : " Nothing changed.", res);
+        resident(0, 0);
         return 1;
     }
     if (fw >= 0x0502 && fs == 0 && hdmi == 1) {
@@ -683,8 +758,9 @@ int main(void)
         if (name[0])
             snprintf(what, sizeof what, " " VRR_VERSION " (%s)", name);
     }
+    const char *res = add_1440(fw);
     const int lfc = lfc_begin();
-    notify("VRR on%s%s.\n%s", what, !lfc ? "" : lfc_is_on() ? " + LFC" : ", LFC off",
+    notify("VRR on%s%s.\n%s%s", what, !lfc ? "" : lfc_is_on() ? " + LFC" : ", LFC off", res,
            kflag_ok ? "Launch your game (restart it if it's already running)."
                     : "Launch your game; if VRR is not active, restart the game once.");
     int watching = 0;
