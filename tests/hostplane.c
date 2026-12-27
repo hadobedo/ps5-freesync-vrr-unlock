@@ -34,6 +34,14 @@ int main(void)
     s.lead = -1; s.lead_s = 0;
     for (int i = 0; i < 5; i++) (void)plane_pick(&s, 1, h, 4);
     CHECK(plane_pick(&s, 1, h, 4) == 1, "a popup makes the UI flip along with the game (37 to 36): stays on the game");
+    /* when the other planes are counted */
+    s.lead = -1; s.lead_s = 0;
+    CHECK(plane_others(&s, -1, 0, 1, 1), "no plane yet: the others in every pass");
+    CHECK(plane_others(&s, 1, 30, 2, 4) && !plane_others(&s, 1, 30, 3, 4), "one second of 4: every second pass");
+    CHECK(!plane_others(&s, 1, 30, 2, 5) && !plane_others(&s, 1, 30, 2, 7), "the other three, the game flips: not at all");
+    CHECK(plane_others(&s, 1, 0, 2, 5), "... the game has not flipped in this second: counted");
+    s.lead = 0;
+    CHECK(plane_others(&s, 1, 30, 2, 5), "... another plane leads: counted, so its 3 s are real ones");
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails != 0;
 }

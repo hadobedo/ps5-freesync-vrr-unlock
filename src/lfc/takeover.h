@@ -32,6 +32,7 @@
 #define LFC_TAKEOVER_H
 #include <stdint.h>
 
+#define LFC_CO_SEEN 20      /* hands off: this many changes in a row to its two values: it is the console's LFC */
 #define LFC_CO_QUIET 4      /* the console asked for bmin and wrote nothing for this many refreshes: it has stopped */
 #define LFC_CO_TRIES 60     /* refreshes LFC corrected before it is judged ... */
 #define LFC_CO_WON_MIN 0.7  /* ... at least this share of them has to run past bmin */
@@ -54,6 +55,12 @@ typedef struct {
 static inline int lfc_co_value(uint32_t mn, uint32_t mx, uint32_t bmin, uint32_t bmax)
 {
     return mn == bmin && (mx == bmin || mx == bmax);
+}
+
+/* one reading while hands off: seen = the count so far, value = lfc_co_value of it. Any other value starts it again */
+static inline unsigned lfc_co_seen(unsigned seen, int changed, int value)
+{
+    return !value ? 0 : changed && seen < LFC_CO_SEEN ? seen + 1 : seen;
 }
 
 /* early enough in the refresh to write MAX: `lines` = since it began, counted from the last moment it had not */

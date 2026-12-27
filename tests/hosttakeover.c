@@ -20,6 +20,11 @@ int main(void)
 {
     ck("console bmin", lfc_co_value(LO, LO, LO, HI), 1);
     ck("console bmax", lfc_co_value(LO, HI, LO, HI), 1);
+    unsigned seen = 0;
+    for (int i = 0; i < 19; i++) seen = lfc_co_seen(lfc_co_seen(seen, 1, 1), 0, 1);
+    ck("19 changes to its two values: not sure yet", seen >= LFC_CO_SEEN, 0);
+    ck("... 20: the console's own LFC", lfc_co_seen(seen, 1, 1) >= LFC_CO_SEEN, 1);
+    ck("... another value: from the start", lfc_co_seen(seen, 1, 0), 0);
     ck("half-written read", lfc_co_value(LO, 1279, LO, HI), 0);
     ck("MIN moved", lfc_co_value(HI, HI, LO, HI), 0);
     ck("start of a refresh", lfc_co_in_time(100, LO), 1);

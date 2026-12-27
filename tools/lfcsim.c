@@ -23,7 +23,7 @@
  *   ./lfcsim engage                                        the step-in crossover per range and placement (CSV)
  * policy: one of POLICY[] (native, window, window-v1, even, ...). LFCSIM_POLL_MS (the daemon's pass, ms),
  * LFCSIM_ALPHA (its smoothing), LFCSIM_WAVE="<fps> <s>" (the frame rate swings by +-fps over s seconds) and
- * LFCSIM_OWN_WINDOWS=1 (OWN_WINDOWS) change the model. Excess stutter = the share of frames more than 4 ms off, minus that share on a display that shows every frame
+ * LFCSIM_OWN_WINDOWS=1 (OWN_WINDOWS) and LFCSIM_NO_HOLD=1 (NO_HOLD) change the model. Excess stutter = the share of frames more than 4 ms off, minus that share on a display that shows every frame
  * the moment it is done (< 0: smoother than that, early frames held to an even pace). */
 #include <math.h>
 #include <stdint.h>
@@ -39,6 +39,7 @@ static double WAVE_FPS, WAVE_S; /* LFCSIM_WAVE: the frame rate swings by +-WAVE_
 static int OWN_WINDOWS;         /* where nothing fits past a narrow range, window-p*: 0 = as target.h (LFC stays on with
                                    MAX = bmax where k - 1 at bmax hold F), 1 = LFC off in any of the range's own
                                    windows (tried, flaps); LFCSIM_OWN_WINDOWS */
+static int NO_HOLD;             /* 1 = without lfc_hold (target.h), as before it; LFCSIM_NO_HOLD */
 #define STUTTER_MS 4.0
 
 typedef enum { M_NATIVE, M_WINDOW, M_EVEN, M_EVEN_MOST, M_NARROW, M_WINDOW_V1 } mode_t_;
@@ -248,7 +249,8 @@ static result_t run(const policy_t *P, double hz_min, double hz_max, double fps,
             }
             if (Fe > 0) {
                 uint32_t lo = 0;
-                const uint32_t p = target(P, Fe, bmin, bmax, &lo);
+                uint32_t p = target(P, Fe, bmin, bmax, &lo);
+                if (!p && active && P->real && !NO_HOLD && lfc_hold(Fe, bmin, bmax)) p = lo = bmin; /* as lfcd.c */
                 if (!active && Fe > eng * bmax && p) { active = 1; cur = 0; }
                 if (active && (Fe < P->release * bmax || !p)) {
                     if (cur) writes++;
@@ -288,6 +290,7 @@ int main(int argc, char **argv)
     if (getenv("LFCSIM_POLL_MS")) POLL_MS = atof(getenv("LFCSIM_POLL_MS"));
     if (getenv("LFCSIM_ALPHA")) ALPHA = atof(getenv("LFCSIM_ALPHA"));
     if (getenv("LFCSIM_OWN_WINDOWS")) OWN_WINDOWS = atoi(getenv("LFCSIM_OWN_WINDOWS"));
+    if (getenv("LFCSIM_NO_HOLD")) NO_HOLD = atoi(getenv("LFCSIM_NO_HOLD"));
     if (getenv("LFCSIM_WAVE")) (void)sscanf(getenv("LFCSIM_WAVE"), "%lf %lf", &WAVE_FPS, &WAVE_S);
     if (argc >= 7 && !strcmp(argv[1], "one")) {
         const policy_t *P0 = policy(argv[6]);

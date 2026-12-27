@@ -189,6 +189,7 @@ GTA VI Unlock FPS set to a fixed 60 Hz (`refresh_hz=60`) together with VRR crash
    | --- | --- | --- |
    | `/data/ps5-vrr-unlock.txt` | What `vrr-on.elf` did on each run, and your monitor's range where it's known | Always, if it exists |
    | `/data/vrr-lfcd.txt` | The LFC log of this boot, with the range and display mode each game got | Problems in a game: no VRR, flicker, stutter at low fps |
+   | `/data/vrr-lfcd-full.txt` | The start of this boot's LFC log, once it got too long | If it exists, together with `vrr-lfcd.txt` |
    | `/data/vrr-lfcd-prev.txt` | The LFC log of the boot before | After a crash. It moves here the next time `vrr-on.elf` runs, so before that it's still `vrr-lfcd.txt` |
    | `/data/vrr-probe.txt` | The probe report | Only when VRR doesn't turn on, or your firmware isn't supported yet (step 2) |
 

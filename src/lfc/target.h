@@ -22,13 +22,19 @@
  * Either way, when nothing fits (a narrow range, as 48-75 Hz or 60-120 Hz, with F / 2 below bmin):
  *  - F still inside the range (F <= bmax, LFC's 0.92 margin): no LFC, VRR shows it as it is (0 returned). A lock at
  *    bmin there would turn a frame time VRR follows exactly into one rounded to the shortest refresh;
- *  - F past the range: the refresh is locked at bmin, the closest even repeat. */
+ *  - F past the range: the refresh is locked at bmin, the closest even repeat.
+ * On a range of about 2 : 1 (60-120 Hz) that limit is right at two refreshes of bmin: a 60 fps game sits on it, and LFC
+ * went on and off up to several times a second, each time with a stutter. There the lock at bmin shows such a frame on
+ * two refreshes, and leaving it is worse than staying: so LFC, once on, keeps it until F is clearly shorter (lfc_hold).
+ * Not on a range under 1.8 : 1: two refreshes of bmin are longer than bmax there and the lock itself stutters. */
 #ifndef LFC_TARGET_H
 #define LFC_TARGET_H
 #include <stdint.h>
 
 #define LFC_LOCK_TOP 0.85  /* a locked refresh is at most this x bmax */
 #define LFC_RETARGET 0.03  /* the range is written again when MAX moves by more than this */
+#define LFC_HOLD 0.95      /* the lock at bmin is kept down to this x the frame time from which it is used ... */
+#define LFC_HOLD_RATIO 1.8 /* ... on a range at least this wide (bmax / bmin) */
 #define LFC_WINDOW_AT 0.25 /* the window: where F sits in it (0 = where it opens, 1 = where the display repeats) */
 
 /* the range for frame time F: returns MAX (0 = no LFC needed, leave the range as the driver set it), *lo = MIN */
@@ -56,6 +62,13 @@ static inline uint32_t lfc_target(double F, uint32_t bmin, uint32_t bmax, int wi
     const uint32_t hi = (uint32_t)(mx + 0.5);
     *lo = window ? bmin : hi;
     return hi;
+}
+
+/* LFC is on and lfc_target returns 0 (nothing fits, F inside the range): 1 = stay on, with the lock at bmin */
+static inline int lfc_hold(double F, uint32_t bmin, uint32_t bmax)
+{
+    const double from = 2.0 * bmin < bmax ? 2.0 * bmin : bmax; /* where lfc_target begins to give a range */
+    return bmax >= LFC_HOLD_RATIO * bmin && F > LFC_HOLD * from;
 }
 
 /* 1 = MAX cur (0: nothing written yet) is to be written again as p */

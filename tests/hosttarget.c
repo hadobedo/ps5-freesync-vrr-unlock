@@ -62,6 +62,13 @@ int main(void)
     CHECK(mid, "window: inside the range, a quarter into the window, for every frame time (48-120 Hz: never the "
                "range's own window)");
     CHECK(lfc_target(1e7, b120, bmax, 1, &lo) == bmax, "window, a frame time past 64 refreshes: the longest refresh");
+    /* the lock at bmin, kept once LFC is on (60-120 Hz: 60 fps is 1000 lines here, 63 fps 952) */
+    CHECK(lfc_target(1001, b60_120, bmax, 1, &lo) == b60_120 + 1 && !lfc_target(999, b60_120, bmax, 1, &lo),
+          "60 fps on 60-120 Hz: right at the limit between a lock and no LFC");
+    CHECK(lfc_hold(999, b60_120, bmax) && lfc_hold(955, b60_120, bmax), "... LFC on: kept from 60 to 62.8 fps");
+    CHECK(!lfc_hold(950, b60_120, bmax), "... given up at 63.2 fps");
+    CHECK(lfc_hold(925, 480, bmax) && !lfc_hold(910, 480, bmax), "48-100 Hz: from the limit there, two refreshes at 100 Hz");
+    CHECK(!lfc_hold(999, b75, bmax) && !lfc_hold(999, b60, bmax), "48-75 and 48-60 Hz: never kept inside the range");
     /* retarget */
     CHECK(lfc_retarget(800, 0) && !lfc_retarget(820, 800) && lfc_retarget(825, 800) && lfc_retarget(775, 800),
           "written again only when MAX moves > 3%");

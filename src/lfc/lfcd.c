@@ -12,9 +12,11 @@
  * Firmware with its own LFC (its strings in kernel data, see native_lfc): runs anyway (Sony's may not cover FreeSync
  * over HDMI, and how it is switched on is not known); /data/ps5-vrr-unlock/lfc-native leaves it to Sony's instead.
  *
- * Loop (~1.5 kHz; 50 Hz while the frame time is well inside the range, see idle.h). Each register read is a kernel
- * copy (several system calls), so a pass reads only the frame counter and the game plane's surface; the other planes
- * every LFC_OTHER_PLANES passes, the range every LFC_RANGE_EVERY passes and again just before any write. Hands off
+ * Loop (~470 Hz; ~1.5 kHz over the console's own LFC and for a new flip history; 50 Hz while the frame time is well
+ * inside the range; see idle.h).
+ * Each register read is a kernel copy (several system calls), so a pass reads only the frame counter and the game
+ * plane's surface; the other planes now and then (plane.h: plane_others; LFC_OTHER_PLANES over the console's LFC), the
+ * range every LFC_RANGE_EVERY passes and again just before any write. Hands off
  * (below) a pass reads the range alone, and 50 times a second while someone keeps rewriting it (13.60 does, every frame
  * for as long as a game runs; idle.h):
  *   - TSC per line calibrated from refreshes (frame counter + hardware line count of the last refresh, +0x1b97); the
@@ -27,7 +29,8 @@
  *     running game); rewritten when MAX moves > 3%. Where nothing fits
  *     and the frame time is still inside the range, LFC stays off (VRR shows it as it is); past it on a range under
  *     1.8 : 1 the window may keep the range's own MAX, a range LFC writes that is the baseline (left_ours).
- *   - frame time < 0.85 x MAX (multiplier would be 1), no flip for 4 x MAX, or nothing needed (target.h) -> baseline
+ *   - frame time < 0.85 x MAX (multiplier would be 1), no flip for 4 x MAX, or nothing needed (target.h; on a range of
+ *     about 2 : 1 only once the frame time is 5% inside it: lfc_hold) -> baseline
  *     written back (VRR as the driver set it).
  *   - every write only into the display mode LFC armed for, over the range it left there (modeguard.h).
  *   - registers not ours and not baseline (mode change, HDR toggle, firmware's own LFC) -> hands off, waits until they
@@ -42,7 +45,9 @@
  *     down for FGNG's start.
  *   - every LFC on / off / held and plane change is logged with the console's time of day.
  *   - game (big app) closes (seen within 0.1 s) -> baseline restored, waits for the next game. Status every 5 s in
- *     /data/vrr-lfcd.txt, the boot before's in /data/vrr-lfcd-prev.txt.
+ *     /data/vrr-lfcd.txt, with what LFC costs (its CPU time, passes and register reads a second) and, when the game
+ *     ends, a line for all of it; the boot before's in /data/vrr-lfcd-prev.txt. Past 1 MB a new one is begun and the
+ *     full one kept as /data/vrr-lfcd-full.txt.
  *   - SIGTERM -> baseline restored, exit (SIGKILL cannot be caught).
  * Part of vrr-on.elf: after VRR is turned on the payload stays resident (lfc_start + lfc_run; the display watch runs in
  * the same loop). Toggle: sending vrr-on.elf while it runs (pid file present + log written in the last 7 s) creates
@@ -57,6 +62,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <sys/time.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
 #include <stdlib.h>
@@ -99,16 +105,18 @@ int sceKernelSendNotificationRequest(int, lfc_notify_t *, unsigned long, int);
 #define PIDFILE "/data/vrr-lfcd.pid"
 #define LOGFILE "/data/vrr-lfcd.txt"
 #define PREVLOG "/data/vrr-lfcd-prev.txt" /* the boot before's log (a crash's last lines) */
+#define FULLLOG "/data/vrr-lfcd-full.txt" /* this boot's log up to 1 MB, when a new one was begun */
 #define NOWATCH "/data/ps5-vrr-unlock/nowatch" /* no range popups (vrr.c), these included */
 #define LFC_ACTIVE "/data/ps5-vrr-unlock/lfc-active" /* there while LFC is armed for a game (fghold.h) */
-#define LFC_OTHER_PLANES 4 /* the planes other than the game's: read every this many passes */
-#define LFC_RANGE_EVERY 8  /* MIN / MAX: read every this many passes (and before every write) */
+#define LFC_OTHER_PLANES 4 /* over the console's own LFC, the planes other than the game's: read every this many passes */
+#define LFC_RANGE_EVERY 3  /* MIN / MAX: read every this many passes, about 6 ms (and before every write) */
 
 static uint64_t regs, g_pml4, g_dmap;
 static double hz;
 static int kptr(uint64_t p) { return (p >> 48) == 0xffff && p != ~0UL; }
 static uint64_t rq(uint64_t a) { uint64_t v = 0; if (kptr(a)) (void)kernel_copyout((intptr_t)a, &v, 8); return v; }
-static uint32_t rr(uint32_t idx) { uint32_t v = 0; (void)kernel_copyout((intptr_t)(regs + (uint64_t)idx * 4), &v, 4); return v; }
+static unsigned long g_reads; /* register reads since the start (cost_line) */
+static uint32_t rr(uint32_t idx) { uint32_t v = 0; g_reads++; (void)kernel_copyout((intptr_t)(regs + (uint64_t)idx * 4), &v, 4); return v; }
 static void wr(uint32_t idx, uint32_t v) { (void)kernel_copyin(&v, (intptr_t)(regs + (uint64_t)idx * 4), 4); }
 
 static lfc_mode_t mode_now(void) { lfc_mode_t m = {rr(R_HT) + 1, rr(R_VT) + 1, rr(R_CTL)}; return m; }
@@ -213,6 +221,26 @@ static void note(const char *m)
     sceKernelSendNotificationRequest(0, &n, sizeof n, 0);
 }
 
+/* what LFC costs the console, in the log: this payload's CPU time and register reads (each one 5 system calls) */
+typedef struct { double cpu; uint64_t tsc; unsigned long reads, passes; } lfc_cost_t;
+static lfc_cost_t cost_now(unsigned long passes)
+{
+    struct rusage u;
+    memset(&u, 0, sizeof u);
+    (void)getrusage(RUSAGE_SELF, &u);
+    return (lfc_cost_t){(double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6,
+                        sceKernelReadTsc(), g_reads, passes};
+}
+/* since `from` (s seconds): "cpu 0.42% of a core, 1502 passes/s, 4592 reads/s" */
+static double cost_text(char *b, size_t n, const lfc_cost_t *from, const lfc_cost_t *to)
+{
+    const double s = (double)(to->tsc - from->tsc) / hz;
+    if (s <= 0) { snprintf(b, n, "-"); return 0; }
+    snprintf(b, n, "cpu %.2f%% of a core, %.0f passes/s, %.0f reads/s", 100 * (to->cpu - from->cpu) / s,
+             (double)(to->passes - from->passes) / s, (double)(to->reads - from->reads) / s);
+    return s;
+}
+
 static int read_pid(void)
 {
     FILE *pf = fopen(PIDFILE, "r");
@@ -253,6 +281,7 @@ int lfc_is_on(void) { return g_on; }
 int lfc_start(void)
 {
     (void)rename(LOGFILE, PREVLOG);
+    (void)unlink(FULLLOG);
     t = fopen(LOGFILE, "w");
     if (!t) return -1;
     (void)unlink(TOGGLEFILE);
@@ -515,13 +544,16 @@ static int session(int app)
     uint64_t last_frame_tsc = sceKernelReadTsc(), stable_since = 0, next_status = last_frame_tsc + (uint64_t)(5 * hz);
     uint32_t fmn = 0, fmx = 0;
     lfc_busy_t busy = {0, 0}; /* hands off: someone keeps rewriting the range (idle.h) */
+    unsigned co_seen = 0;     /* ... changes in a row to one of the console's own LFC's two values (takeover.h) */
     /* hands off, per status line: how often the range changed, and the MIN / MAX seen */
     unsigned fchg = 0;
     uint32_t fs_mn_lo = ~0u, fs_mn_hi = 0, fs_mx_lo = ~0u, fs_mx_hi = 0;
     double flast = 0, favg = 0;
     uint64_t fl_used = 0, calm_since = 0, low_since = 0, full_at = 0; /* full_at: a refresh ran to MAX (fghold.h) */
+    uint64_t woke_at = 0; /* the slow poll ended (0: not yet) */
+    int woke_slow = 0;    /* ... for a long refresh, and its first flips are being timed (lfc_idle_dropped) */
     int idle = 0, idles = 0, held_logged = 0, timed = 0; /* timed: last_frame_tsc is a refresh's start */
-    unsigned pass = 0;
+    unsigned pass = 0, picks = 0;
     /* takeover.h: co = LFC runs over the console's own */
     static time_t co_given_up;   /* the game (its start) it did not work in */
     static time_t co_proved;     /* the game it has worked in: a time without it there is only a break */
@@ -533,12 +565,21 @@ static int session(int app)
     uint64_t prev_pass = 0, ref_lo = 0, co_quiet = 0, co_again = 0; /* ref_lo: the last moment the refresh had not begun */
     int co_flip = 0;             /* a plane flipped in this refresh */
     plane_pick_t pp = {-1, 0};
+    unsigned long passes = 0;
+    uint64_t slow = 0; /* TSC ticks spent at the slow poll */
+    const lfc_cost_t cost0 = cost_now(0);
+    lfc_cost_t cost = cost0;
+    char cb[96];
     for (;;) {
         if (g_term) { rc = S_TERM; break; }
+        passes++;
         const uint64_t now = sceKernelReadTsc();
         /* the slow poll (idle.h): only the line count of the last refresh and the range, until one of them says wake */
-        if (idle && lfc_idle_wake(rr(R_LAST) >> 16, bmin, bmax, rr(R_MIN) + 1, rr(R_MAX) + 1)) {
+        uint32_t last_lines = 0;
+        if (idle && lfc_idle_wake(last_lines = rr(R_LAST) >> 16, bmin, bmax, rr(R_MIN) + 1, rr(R_MAX) + 1)) {
             idle = 0;
+            woke_slow = lfc_idle_wake(last_lines, bmin, bmax, bmin, bmax);
+            woke_at = now;
             nfl = 0;
             favg = 0;
             calm_since = 0;
@@ -550,6 +591,17 @@ static int session(int app)
         }
         if (!idle) {
             pass++;
+            /* ownership check (every LFC_RANGE_EVERY passes; a write checks again first). Read before the frame counter:
+               over the console's LFC a refresh that begins between the two is then only seen a pass later. The other way
+               round its new MAX was there with the refresh not yet counted, and the frame's first refresh, taken for
+               its second, was left open (takeover.h: rep) */
+            const int check = foreign || co || pass % LFC_RANGE_EVERY == 0;
+            /* the range as LFC left it: its own (cur_lo / cur), else the baseline (cur = 0: nothing written yet) */
+            const uint32_t want_mn = active && cur ? cur_lo : bmin, want_mx = active && cur ? cur : bmax;
+            const uint32_t mn = check ? rr(R_MIN) + 1 : want_mn;
+            uint32_t mx = check ? rr(R_MAX) + 1 : want_mx;
+            /* (over the console's: a value nobody writes is read again, the console may be writing it) */
+            const uint32_t cmx = co && mx != cs.seen && !lfc_co_value(mn, mx, bmin, bmax) ? rr(R_MAX) + 1 : mx;
             /* refresh: calibrate ticks per line from the hardware's own line count of the last refresh. Hands off,
                nothing but the range is read: the frame counter and the surfaces start again when it ends */
             const uint32_t fr = foreign ? last_frame : rr(R_FRAME);
@@ -569,7 +621,8 @@ static int session(int app)
             }
             /* flip: surface address change on the animating plane (re-picked every second); the other planes are only
                counted for that pick, so they are read less often */
-            const int others = game < 0 || pass % LFC_OTHER_PLANES == 0 || (co && started);
+            const int others = co ? game < 0 || pass % LFC_OTHER_PLANES == 0 || started
+                                  : plane_others(&pp, game, game < 0 ? 0 : hits[game], pass, picks);
             for (int n = 0; n < NHUBP; n++) {
                 if (foreign || (n != game && !others)) continue;
                 const uint32_t a = rr(R_SURF(n));
@@ -585,30 +638,22 @@ static int session(int app)
             }
             if (!foreign && now >= next_pick) {
                 next_pick = now + (uint64_t)hz;
+                picks++;
                 const int best = plane_pick(&pp, game, hits, NHUBP);
                 if (best != game) {
                     fprintf(t, "%s plane %d -> %d (flips last second:", ts(), game, best);
                     for (int n = 0; n < NHUBP; n++) fprintf(t, " %u", hits[n]);
                     fprintf(t, ")\n");
                     fflush(t);
-                    game = best; nfl = 0; favg = 0;
+                    game = best; nfl = 0; favg = 0; woke_slow = 0;
                 }
                 memcpy(prev_hits, hits, sizeof hits);
                 memset(hits, 0, sizeof hits);
             }
-            /* ownership check (every LFC_RANGE_EVERY passes; a write checks again first) */
-            const int check = foreign || co || pass % LFC_RANGE_EVERY == 0;
-            /* the range as LFC left it: its own (cur_lo / cur), else the baseline (cur = 0: nothing written yet) */
-            const uint32_t want_mn = active && cur ? cur_lo : bmin, want_mx = active && cur ? cur : bmax;
-            const uint32_t mn = check ? rr(R_MIN) + 1 : want_mn;
-            uint32_t mx = check ? rr(R_MAX) + 1 : want_mx;
             /* hands off: every reading, the baseline's too, has to stay put for 2 s before LFC takes it (13.60's own
                LFC rewrites MAX on every frame below the range: LFC stays out of that, with one log line) */
             int ours = !foreign && mn == want_mn && mx == want_mx;
-            uint32_t cmx = mx;
             if (co) {
-                /* (a value nobody writes is read again: the console may be writing it) */
-                if (cmx != cs.seen && !lfc_co_value(mn, cmx, bmin, bmax)) cmx = rr(R_MAX) + 1;
                 const unsigned cw = cs.con_writes;
                 const lfc_co_res_t res = lfc_co_step(&cs, started, ref_lines, co_flip, mn, cmx, bmin, bmax, active ? cur : 0);
                 if (cs.con_writes != cw) co_quiet = now;
@@ -644,7 +689,7 @@ static int session(int app)
                 if (mx < fs_mx_lo) fs_mx_lo = mx;
                 if (mx > fs_mx_hi) fs_mx_hi = mx;
                 const int changed = !foreign || mn != fmn || mx != fmx;
-                if (!foreign) busy = (lfc_busy_t){0, 0};
+                if (!foreign) { busy = (lfc_busy_t){0, 0}; co_seen = 0; }
                 if (lfc_busy_step(&busy, changed, changed ? 0 : (double)(now - stable_since) / hz)) stable_since = now;
                 if (changed) {
                     fchg++;
@@ -665,9 +710,10 @@ static int session(int app)
                     else fprintf(t, "%s new baseline %u/%u (H_TOTAL %u V_TOTAL %u)\n", ts(), bmin, bmax, armed.ht, armed.vt);
                     sync_log();
                 }
-                /* the console's own LFC for certain (20 changes in a row, nothing but its two values): over it */
-                if (foreign && !lfc_co_value(mn, mx, bmin, bmax) && !lfc_co_value(mn, rr(R_MAX) + 1, bmin, bmax)) busy = (lfc_busy_t){0, 0};
-                if (foreign && own && busy.slow && co_given_up != g_game_t0 && now >= co_again && lfc_same_mode(armed, mode_now())) {
+                /* the console's own LFC for certain (20 changes in a row, nothing but its two values): over it. Counted
+                   apart from `busy`: whatever is written, the poll is slow while it goes on */
+                if (foreign && own) co_seen = lfc_co_seen(co_seen, changed, lfc_co_value(mn, mx, bmin, bmax) || lfc_co_value(mn, rr(R_MAX) + 1, bmin, bmax));
+                if (foreign && own && busy.slow && co_seen >= LFC_CO_SEEN && co_given_up != g_game_t0 && now >= co_again && lfc_same_mode(armed, mode_now())) {
                     co = 1; foreign = 0; cs = co_none; cs.con = cs.seen = mx == bmin ? bmin : bmax; co_quiet = now;
                     nfl = 0; favg = 0; low_since = 0; held_logged = 0; calm_since = 0;
                     for (int n = 0; n < NHUBP; n++) { surf[n] = rr(R_SURF(n)); hits[n] = 0; }
@@ -680,6 +726,8 @@ static int session(int app)
                 /* frame time in lines, from the last 5 flip intervals (smoothed below) */
                 double F = 0;
                 const int stale = game < 0 || (nfl && (double)(now - fl[5]) > 4.0 * bmax * tpl);
+                if (nfl == 6 || active || stale) woke_slow = 0;
+                if (woke_slow && !g_fg_session && (F = lfc_idle_dropped(fl, nfl, tpl, bmax)) > 0) flast = favg = F;
                 if (nfl == 6 && !stale) {
                     double iv[5];
                     for (int i = 0; i < 5; i++) iv[i] = (double)(fl[i + 1] - fl[i]);
@@ -707,14 +755,15 @@ static int session(int app)
                     calm_since = 0;
                 else if (!calm_since)
                     calm_since = now;
-                else if (now - calm_since > (uint64_t)(LFC_IDLE_CALM_S * hz)) {
+                else if (now - calm_since > (uint64_t)(lfc_idle_need(woke_at ? (double)(now - woke_at) / hz : -1) * hz)) {
                     idle = 1;
                     idles++;
                 }
                 /* LFC on: the frame time past 0.92 x MAX; during a frame generation session only once that has lasted
                    FG_ENGAGE_S (fghold.h: a pause in generation must not lock the refresh under it) */
                 uint32_t lo = 0;
-                const uint32_t p = F <= 0 ? 0 : co ? lfc_co_target(F, bmin, bmax, &co_k) : lfc_target(F, bmin, bmax, window, &lo); /* 0: VRR shows F as it is */
+                uint32_t p = F <= 0 ? 0 : co ? lfc_co_target(F, bmin, bmax, &co_k) : lfc_target(F, bmin, bmax, window, &lo); /* 0: VRR shows F as it is */
+                if (!p && F > 0 && active && !co && lfc_hold(F, bmin, bmax)) p = lo = bmin; /* (no on and off at the limit) */
                 if (!active && F > 0.92 * bmax && p && fg_low_real(g_fg_session, co, full_at ? (double)(now - full_at) / hz : -1)) {
                     if (!low_since) low_since = now;
                     const double low_s = (double)(now - low_since) / hz;
@@ -809,7 +858,7 @@ static int session(int app)
         }
         if (now >= next_status) {
             next_status = now + (uint64_t)(5 * hz);
-            if (ftell(t) > (1 << 20)) { fclose(t); t = fopen(LOGFILE, "w"); if (!t) { rc = S_TAKEOVER; break; } }
+            if (ftell(t) > (1 << 20)) { fclose(t); (void)rename(LOGFILE, FULLLOG); t = fopen(LOGFILE, "w"); if (!t) { rc = S_TAKEOVER; break; } }
             if (idle)   /* the slow poll times no flips: what it reads is the last refresh's line count */
                 fprintf(t, "%s status: VRR%s (slow poll) last refresh %u lines (%.1f Hz), range %u/%u | switches %d writes %d slow polls %d\n",
                         ts(), foreign ? " (hands off)" : "", rr(R_LAST) >> 16, tpl ? hz / ((rr(R_LAST) >> 16) * tpl + 1e-9) : 0,
@@ -825,10 +874,18 @@ static int session(int app)
             if (co)
                 fprintf(t, "%s   takeover: console wrote %u, LFC %u, too late %u, %u of %u corrected refreshes ran on\n", ts(),
                         cs.con_writes, cs.writes, cs.late, cs.won, cs.tries);
+            const lfc_cost_t c = cost_now(passes);
+            (void)cost_text(cb, sizeof cb, &cost, &c);
+            fprintf(t, "%s   cost: %s\n", ts(), cb);
+            cost = c;
             fchg = 0; fs_mn_lo = fs_mx_lo = ~0u; fs_mn_hi = fs_mx_hi = 0;
             fflush(t);
         }
-        usleep(idle || (foreign && busy.slow) ? LFC_IDLE_US : 500);
+        const int slowly = idle || (foreign && busy.slow);
+        /* (the first flips after the slow poll or a new plane decide alone whether LFC starts: timed finely) */
+        const int fresh = lfc_fresh(nfl, nfl ? (double)(now - fl[5]) / hz : -1, woke_at ? (double)(now - woke_at) / hz : -1);
+        usleep(slowly ? LFC_IDLE_US : co || foreign || fresh ? LFC_PASS_FINE_US : LFC_PASS_US);
+        if (slowly) slow += sceKernelReadTsc() - now;
     }
     /* put the range back only if LFC's range is still there, untouched, in the same mode (modeguard.h): a closing game
        has often changed the mode already, and the old range written into the new mode can stall the display */
@@ -844,6 +901,10 @@ static int session(int app)
                     : rc == S_TERM ? "stopped by SIGTERM"
                     : rc == S_FG ? fg_why_text() : "game closed",
                 rr(R_MIN) + 1, rr(R_MAX) + 1);
+        const lfc_cost_t c = cost_now(passes);
+        const double s = cost_text(cb, sizeof cb, &cost0, &c);
+        fprintf(t, "%s   in %.0f s: LFC on %d times, %d range writes, slow poll %.0f%% of the time, %s\n", ts(), s, switches, writes,
+                s > 0 ? 100 * (double)slow / hz / s : 0, cb);
         sync_log();
     }
     return rc;

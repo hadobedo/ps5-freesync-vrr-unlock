@@ -4,6 +4,12 @@ What changed in each release. A release's notes on GitHub are its section here, 
 the files below it (`.github/workflows/tests.yml`): write the section before the release is made. v1.3.3 and older:
 see their [release pages](https://github.com/hadobedo/ps5-freesync-vrr-unlock/releases).
 
+## v1.3.10
+
+- **LFC needs less CPU.** While it's on, about 2% of one core instead of 5%. In games at a steady 60 fps, about 0.5%. Measured on a 13.60 console. `lfc-takeover` still needs the fast checks, so nothing changes there
+- **No more switching on and off at 60 fps on 60-120 Hz.** LFC could go on and off several times a second there, each time with a stutter. Now it stays on until the game is clearly faster. Only seen in a simulation so far, please report how it goes
+- The LFC log shows what LFC costs. A log that gets too long is kept as `/data/vrr-lfcd-full.txt` instead of being thrown away
+
 ## v1.3.9
 
 - **`lfc-takeover` stays on after a visit to the home screen.** In v1.3.8, going to the home screen could hand GTA 6 back to the console's LFC until the game was restarted. Now ours is back a few seconds after you return to the game, without a popup
