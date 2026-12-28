@@ -192,6 +192,18 @@ int main(int argc, char **argv)
                 printf("  profile %s: consistent\n", PROFILES[i].tested);
             }
     }
+    if (d.fw >= 0x0700) {
+        vr_setting s;
+        if (vr_find_value(c, &t, VR_KEY_1440P, &s))
+            printf("FAIL: key %#x\n", VR_KEY_1440P), bad++;
+        else {
+            uint32_t v = 0;
+            dread(&d, s.current, &v, 4);
+            printf("key %#x: entry %d, current %#" PRIx64 " (+%#x) = %u\n", s.key, s.idx, s.current, s.field, v);
+            if (d.fw == 0x1360)
+                CHECK("1440p test result", s.field, 0x300);
+        }
+    }
     vr_close(c);
     printf(x ? (bad ? "%d FAILURE(S)\n" : "all as expected\n") : "(no expected values for this firmware)\n", bad);
     return bad ? 1 : 0;

@@ -282,11 +282,10 @@ static int mov_from_rbp(const uint8_t *p, int len, int32_t *d)
     return ((m >> 3) & 7) | rexr << 3;
 }
 
-int vr_find_setting(vr_ctx *c, const vr_table *t, uint32_t key, uint32_t value, vr_setting *s)
+int vr_find_value(vr_ctx *c, const vr_table *t, uint32_t key, vr_setting *s)
 {
     memset(s, 0, sizeof *s);
     s->key = key;
-    s->value = value;
     /* 1. the entry */
     const uint8_t *tb = data_at(c, t->addr, (size_t)t->n * 0x10);
     if (!tb)
@@ -341,6 +340,14 @@ int vr_find_setting(vr_ctx *c, const vr_table *t, uint32_t key, uint32_t value, 
     if ((s->field & 3) || s->field < (uint32_t)t->n * 0x10 || !data_at(c, t->addr, (size_t)s->field + 4))
         return LOG("  find %#x: field %#x is not after the table in its region\n", key, s->field), -1;
     s->current = t->addr + s->field;
+    return 0;
+}
+
+int vr_find_setting(vr_ctx *c, const vr_table *t, uint32_t key, uint32_t value, vr_setting *s)
+{
+    if (vr_find_value(c, t, key, s))
+        return -1;
+    s->value = value;
 
     /* 3. the read: mov edi,key; jmp READ */
     int nsite = 0;

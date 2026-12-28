@@ -10,6 +10,7 @@
 #define VR_KEY_FIRST 0x0A030000u        /* v_mode: the first entry of the settings table */
 #define VR_KEY_VRR 0x0A720000u          /* v_vrr */
 #define VR_KEY_MONITOR_TYPE 0x0A730000u /* v_vrr_monitor_type */
+#define VR_KEY_1440P 0x0A2A0000u        /* v_display_1440p_confirmed: the result of Test 1440p Output */
 #define VR_MAX_REGIONS 64
 #define VR_MAX_PATCH 32
 
@@ -56,6 +57,8 @@ void vr_close(vr_ctx *c);
 /* code instruction starts and direct-branch targets (for tests): 1 if `a` starts an instruction */
 int vr_is_insn(const vr_ctx *c, uint64_t a);
 int vr_find_table(vr_ctx *c, vr_table *t);
+/* only where a setting is kept (idx, stored, current, field): enough for one whose value is written, not patched */
+int vr_find_value(vr_ctx *c, const vr_table *t, uint32_t key, vr_setting *s);
 int vr_find_setting(vr_ctx *c, const vr_table *t, uint32_t key, uint32_t value, vr_setting *s);
 
 #endif
